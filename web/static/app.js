@@ -6,9 +6,6 @@ const GRID = "#123";
 const DIM = "#1a7a33";
 const TAU = 2 * Math.PI;
 const DEG = 180 / Math.PI;
-const MODES = ["DETENTS", "SPRING", "FREE", "FLYWHEEL"];
-const SHAPES = ["LINEAR", "SINE", "NOTCH"];
-const SLIDER_RANGE = { lo: [-20, 40], hi: [-20, 40] }; // number box takes the full range
 const TRAIL = 30;
 
 let params = null;  // what we want (server's copy)
@@ -126,7 +123,7 @@ const chart = new Chart(document.getElementById("plot"), {
     scales: {
       x: { type: "linear", min: 0, max: 360, grid: { color: GRID }, border: { color: DIM }, afterBuildTicks: (axis) => { axis.ticks = xTicks.map((value) => ({ value })); },
         ticks: { callback: (v) => String(Math.round(v * 10) / 10) }, title: { display: true, text: "knob angle within one turn (deg)" } },
-      y: { grid: { color: (c) => (c.tick.value === 0 ? DIM : GRID) }, border: { color: DIM }, title: { display: true, text: "torque (V)" } },
+      y: { afterBuildTicks: (axis) => { axis.ticks = axis.ticks.filter((t) => Math.abs(t.value * 2 - Math.round(t.value * 2)) < 1e-6); }, grid: { color: (c) => (c.tick.value === 0 ? DIM : GRID) }, border: { color: DIM }, title: { display: true, text: "pull (V)" } },
     },
   },
 });
@@ -242,8 +239,8 @@ function fixed(x, digits) { const t = x.toFixed(digits); return Number(t) === 0 
 function renderReadout() {
   const t = live;
   document.getElementById("readout").textContent =
-    `angle ${phaseText(t.angle * DEG).padStart(5)} deg  turn ${Math.floor(t.angle / TAU)}  click ${t.detent}  ` +
-    `speed ${fixed(t.velocity, 1).padStart(6)} rad/s  torque ${fixed(t.voltage, 2).padStart(5)} V`;
+    `click ${t.detent}   ${phaseText(t.angle * DEG)}°   ` +
+    `${fixed(t.velocity / TAU, 2)} turns/s   pull ${fixed(t.voltage, 2)} V`;
 }
 
 function mismatches() {
@@ -251,25 +248,82 @@ function mismatches() {
   return Object.keys(params).filter((k) => !(k in echo) || Math.abs(echo[k] - params[k]) > 1e-4 * Math.max(1, Math.abs(params[k])));
 }
 
+// Debug switch, local server only: hand the knob to knob.rcdis.co and back.
+function renderHandoff() {
+  const b = document.getElementById("handoff");
+  b.hidden = !status || status.link !== "udp";
+  if (b.hidden) return;
+  b.textContent = status.released ? "USING knob.rcdis.co (take back)" : "USING LOCAL (hand to knob.rcdis.co)";
+  b.classList.toggle("on", !status.released);
+}
+document.getElementById("handoff").onclick = () => send({ type: "release", on: !status.released });
+
+// One plain line; the details are in the tooltip.
 function renderStatus() {
+  renderHandoff();
   const el = document.getElementById("status");
-  if (!status) { el.className = ""; el.textContent = "server disconnected"; return; }
+  if (!status) {
+    el.className = "bad"; el.textContent = "○ server offline, reconnecting..."; el.title = ""; return;
+  }
   if (!status.knob) {
     el.className = "";
-    el.textContent = `server ok - waiting for ${status.host}` + (status.sending_to ? ` (${status.sending_to})` : " (not resolved)");
+    el.textContent = `○ looking for the knob (${status.host})...`;
+    el.title = status.sending_to ? `sending to ${status.sending_to}` : `${status.host} does not resolve`;
     return;
   }
-  const off = mismatches();
   el.className = "ok";
-  el.innerHTML = "";
-  el.append(`knob ${status.knob} - ${status.pps} pkt/s` + (loopHz ? ` - FOC ${loopHz} Hz` : "") + " - ");
-  const sync = document.createElement("span");
-  sync.textContent = off.length ? `syncing ${off.join(",")}` : "synced";
-  if (off.length) sync.className = "bad";
-  el.append(sync);
+  el.textContent = mismatches().length ? "● knob connected, syncing..." : "● knob connected";
+  el.title = `${status.knob} · ${status.pps} packets/s` + (loopHz ? ` · motor loop ${loopHz} Hz` : "");
 }
 
 // ---------------------------------------------------------------- controls
+// Everything is shown in units you can feel: degrees, %, turns/s, ms.
+// mul converts the firmware value to what is shown; log makes the low end of a
+// slider roomy (0 at the far left, then log from `log` up to max).
+
+const MODES = [
+  { label: "Clicks", hint: "detents: the knob clicks from step to step" },
+  { label: "Spring", hint: "one centre; it always pulls back to where you switched it on" },
+  { label: "Free", hint: "no clicks, only damping" },
+  { label: "Flywheel", hint: "clicks when slow; flick it and it coasts" },
+];
+const SHAPES = [
+  { label: "Linear", hint: "pull grows steadily with distance" },
+  { label: "Rounded", hint: "soft, sine-shaped clicks" },
+  { label: "Notched", hint: "a sharp notch, then a flat hold" },
+];
+
+const CONTROLS = {
+  n:      { label: "Clicks per turn", hint: "how many clicks in one full turn", digits: 0 },
+  k:      { label: "Strength", hint: "how hard each click pulls back", digits: 1 },
+  d:      { label: "Damping", hint: "resists fast turning and stops wobble", digits: 3, log: 0.001 },
+  kwall:  { label: "Wall strength", hint: "how hard the end stops push back", digits: 1 },
+  assist: { label: "Spin assist", hint: "pushes along with a flick. Too much and it spins by itself: stop the motor", digits: 3, log: 0.001 },
+  fric:   { label: "Coast drag", hint: "steady drag that brings a spin to a stop", digits: 2 },
+  vstart: { label: "Coast above", unit: "turns/s", mul: 1 / TAU, hint: "spin faster than this and it coasts instead of clicking", digits: 2 },
+  snap:   { label: "Snap point", unit: "%", mul: 100, hint: "how far towards the next click before it jumps over (50% = halfway)", digits: 0 },
+  dead:   { label: "Deadband", unit: "°", mul: DEG, hint: "slack around each click where nothing pulls", digits: 1 },
+  vmax:   { label: "Max pull", unit: "%", mul: 100 / 1.4, hint: "caps every force; lower is gentler", digits: 0 },
+  tf:     { label: "Speed smoothing", unit: "ms", mul: 1000, hint: "higher = smoother damping but laggier", digits: 0 },
+};
+const MAIN = ["n", "k", "d"];
+const FLYWHEEL = ["assist", "fric", "vstart"];
+const FINE = ["snap", "dead", "vmax", "tf"];
+
+function specOf(key) { return spec.find((s) => s.key === key); }
+function applies(key) { const s = specOf(key); return s && s.modes.includes(params.mode); }
+
+// slider position <-> firmware value
+function toSlider(c, s, v) {
+  if (!c.log) return v;
+  if (v <= 0) return 0;
+  return 0.02 + 0.98 * Math.log(v / c.log) / Math.log(s.max / c.log);
+}
+function fromSlider(c, s, x) {
+  if (!c.log) return x;
+  return x < 0.02 ? 0 : c.log * Math.pow(s.max / c.log, (x - 0.02) / 0.98);
+}
+function shown(c, v) { return (v * (c.mul || 1)).toFixed(c.digits); }
 
 let pending = {};
 let flushTimer = null;
@@ -279,80 +333,118 @@ function setParam(key, value) {
   if (!flushTimer) flushTimer = setTimeout(() => { send({ type: "params", params: pending }); pending = {}; flushTimer = null; }, 30);
   scheduleDraw();
 }
+function setParams(values) { for (const [k, v] of Object.entries(values)) setParam(k, v); renderControls(); }
 
-function buttonRow(container, labels, active, onClick) {
-  container.innerHTML = "";
-  labels.forEach((label, i) => {
-    const b = document.createElement("button");
-    b.textContent = label;
-    b.classList.toggle("on", active(i, label));
-    b.onclick = () => onClick(i, label);
-    container.append(b, " ");
-  });
-}
-
-function renderControls() {
-  const p = params;
-  const stops = p.lo <= p.hi;
-  buttonRow(document.getElementById("modes"), MODES, (i) => i === p.mode, (i) => { setParam("mode", i); renderControls(); });
-  buttonRow(document.getElementById("shapes"), SHAPES, (i) => i === p.shape, (i) => { setParam("shape", i); renderControls(); });
-  buttonRow(document.getElementById("presets"), Object.keys(presets), () => false, (_, name) => send({ type: "preset", name }));
-  document.getElementById("shaperow").hidden = !(p.mode === 0 || p.mode === 3);
-  document.getElementById("stoprow").hidden = !(p.mode === 0 || p.mode === 3);
-  const stopsBtn = document.getElementById("stops");
-  stopsBtn.textContent = stops ? `ON ${p.lo}..${p.hi}` : "OFF";
-  stopsBtn.classList.toggle("on", stops);
-  stopsBtn.onclick = () => {
-    if (stops) { setParam("lo", 1); setParam("hi", 0); }
-    else { setParam("lo", 0); setParam("hi", 10); }
-    renderControls();
-  };
-
-  const grid = document.getElementById("params");
-  const focused = document.activeElement;
-  // Don't rebuild under the user's cursor: just refresh values.
-  if (grid.dataset.layout === layoutKey()) {
-    for (const s of spec) {
-      for (const input of grid.querySelectorAll(`[data-key="${s.key}"]`)) {
-        if (input !== focused) input.value = p[s.key];
-      }
-    }
-    return;
-  }
-  grid.dataset.layout = layoutKey();
-  grid.innerHTML = "";
-  for (const s of spec) {
-    if (s.key === "shape" || !s.modes.includes(p.mode)) continue;
-    if (["lo", "hi", "kwall"].includes(s.key) && !stops) continue;
-    const [smin, smax] = SLIDER_RANGE[s.key] || [s.min, s.max];
-    const key = el("span", "key", s.key);
-    const slider = Object.assign(document.createElement("input"), { type: "range", min: smin, max: smax, step: s.step, value: p[s.key] });
-    const number = Object.assign(document.createElement("input"), { type: "number", min: s.min, max: s.max, step: s.step, value: p[s.key] });
-    slider.dataset.key = number.dataset.key = s.key;
-    const update = (src, other) => () => {
-      const v = clamp(+src.value, s.min, s.max);
-      if (!isFinite(v)) return;
-      other.value = v;
-      setParam(s.key, v);
-      if (s.key === "lo" || s.key === "hi") document.getElementById("stops").textContent = `ON ${params.lo}..${params.hi}`;
-    };
-    slider.oninput = update(slider, number);
-    number.onchange = update(number, slider);
-    grid.append(key, slider, number, el("span", "unit", s.unit), el("span", "hint", s.hint));
-  }
-}
-
-function layoutKey() { return `${params.mode}/${params.lo <= params.hi}/${spec.length}`; }
-
-function el(tag, cls, text) {
+function h(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
-  e.className = cls;
-  e.textContent = text;
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e[k] = v;
+    else e.setAttribute(k, v);
+  }
+  e.append(...children.filter((c) => c !== null && c !== undefined));
   return e;
 }
 
-// One motor button. Its look always comes from what the knob reports, never
-// from what we asked for; "pending" only covers the moment in between.
+function section(title, ...children) { return h("div", { class: "section" }, title ? h("div", { class: "title" }, title) : null, ...children); }
+
+function segmented(items, active, onPick, fill = true) {
+  return h("div", { class: fill ? "seg fill" : "seg" },
+    ...items.map((it, i) => h("button", { class: active(i) ? "on" : "", title: it.hint || "", onclick: () => onPick(i) }, it.label)));
+}
+
+function slider(key) {
+  const c = CONTROLS[key], s = specOf(key);
+  const range = h("input", { type: "range", min: c.log ? 0 : s.min, max: c.log ? 1 : s.max, step: c.log ? "any" : s.step, "data-key": key, "data-role": "slider" });
+  const box = h("input", { type: "number", step: "any", "data-key": key, "data-role": "box" });
+  range.value = toSlider(c, s, params[key]);
+  box.value = shown(c, params[key]);
+  range.oninput = () => {
+    let v = fromSlider(c, s, +range.value);
+    if (c.log && v > 0) v = Number(v.toPrecision(2));
+    v = clamp(v, s.min, s.max);
+    box.value = shown(c, v);
+    setParam(key, v);
+  };
+  box.onchange = () => {
+    const v = clamp(+box.value / (c.mul || 1), s.min, s.max);
+    if (!isFinite(v)) return;
+    box.value = shown(c, v);
+    range.value = toSlider(c, s, v);
+    setParam(key, v);
+  };
+  return h("div", { class: "ctl" },
+    h("div", { class: "top" }, h("label", { title: c.hint }, c.label), box, h("span", { class: "unit" }, c.unit || "")),
+    range);
+}
+
+function stepper(key, min, max) {
+  const box = h("input", { type: "number", step: 1, "data-key": key, "data-role": "box" });
+  box.value = params[key];
+  const set = (v) => {
+    v = clamp(Math.round(v), min, max);
+    box.value = v;
+    // keep lo <= hi so the stops stay on
+    if (key === "lo" && v > params.hi) setParam("hi", v);
+    if (key === "hi" && v < params.lo) setParam("lo", v);
+    setParam(key, v);
+    renderControls();
+  };
+  box.onchange = () => set(+box.value);
+  return [h("button", { onclick: () => set(params[key] - 1), title: "one click less" }, "−"), box,
+          h("button", { onclick: () => set(params[key] + 1), title: "one click more" }, "+")];
+}
+
+function matchesPreset(p) { return Object.keys(p).every((k) => Math.abs(p[k] - params[k]) < 1e-6); }
+
+function renderControls() {
+  const panel = document.getElementById("panel");
+  const focused = document.activeElement;
+  // While you drag or type, only refresh values so nothing jumps under the cursor.
+  if (panel.dataset.layout === layoutKey()) {
+    for (const input of panel.querySelectorAll("[data-key]")) {
+      if (input === focused) continue;
+      const key = input.dataset.key, c = CONTROLS[key];
+      if (input.dataset.role === "slider") input.value = toSlider(c, specOf(key), params[key]);
+      else input.value = c ? shown(c, params[key]) : params[key];
+    }
+    for (const b of panel.querySelectorAll(".presets button")) b.classList.toggle("on", matchesPreset(presets[b.textContent]));
+    return;
+  }
+  panel.dataset.layout = layoutKey();
+  const p = params;
+  const clicky = p.mode === 0 || p.mode === 3;
+  const stops = p.lo <= p.hi;
+  const pick = (key) => (i) => { setParam(key, i); renderControls(); };
+
+  const sections = [
+    section("Feel",
+      segmented(MODES, (i) => i === p.mode, pick("mode")),
+      h("div", { class: "seg presets", style: "margin-top:8px" },
+        ...Object.keys(presets).map((name) => h("button", {
+          class: matchesPreset(presets[name]) ? "on" : "", title: "load this preset",
+          onclick: () => send({ type: "preset", name }),
+        }, name)))),
+    section(null, ...MAIN.filter(applies).map(slider),
+      clicky ? h("div", { class: "ctl" }, h("div", { class: "top" }, h("label", { title: "shape of each click" }, "Click shape")),
+        segmented(SHAPES, (i) => i === p.shape, pick("shape"))) : null),
+    clicky ? section("End stops",
+      segmented([{ label: "Off", hint: "turn forever" }, { label: "On", hint: "walls at the first and last click" }],
+        (i) => i === (stops ? 1 : 0),
+        (i) => setParams(i ? { lo: 0, hi: 10 } : { lo: 1, hi: 0 })),
+      stops ? h("div", { class: "stops" }, "from click", ...stepper("lo", -999, 999), "to", ...stepper("hi", -999, 999)) : null,
+      stops ? slider("kwall") : null) : null,
+    p.mode === 3 ? section("Coasting", ...FLYWHEEL.map(slider)) : null,
+    section("Fine tuning", ...FINE.filter(applies).map(slider)),
+  ];
+  panel.replaceChildren(...sections.filter(Boolean));
+}
+
+function layoutKey() { return `${params.mode}/${params.lo <= params.hi}/${spec.length}/${Object.keys(presets).join()}/${params.shape}`; }
+
+// ---------------------------------------------------------------- motor
+// One button. Its look always comes from what the knob reports, never from
+// what we asked for; "pending" only covers the moment in between.
 let motorPending = null; // { want: true|false, until: ms }
 
 function knobAlive() { return status && status.knob && live; }
@@ -360,19 +452,19 @@ function knobAlive() { return status && status.knob && live; }
 function renderMotor() {
   const b = document.getElementById("motor");
   if (motorPending && (Date.now() > motorPending.until || (live && live.enabled === motorPending.want))) motorPending = null;
-  let cls, title, hint;
+  let cls, title, action;
   if (!knobAlive()) {
-    [cls, title, hint] = ["unknown", "NO KNOB", "waiting for telemetry"];
+    [cls, title, action] = ["unknown", "NO KNOB", "waiting..."];
   } else if (motorPending) {
-    [cls, title, hint] = [motorPending.want ? "off" : "on", motorPending.want ? "TURNING ON..." : "STOPPING...", "waiting for the knob"];
+    [cls, title, action] = [motorPending.want ? "off" : "on", motorPending.want ? "STARTING..." : "STOPPING...", "waiting for the knob"];
   } else if (live.enabled) {
-    [cls, title, hint] = ["on", "\u25CF MOTOR ON", "click or space = stop"];
+    [cls, title, action] = ["on", "● MOTOR ON", "press to stop · <kbd>space</kbd>"];
   } else {
-    [cls, title, hint] = ["off", "\u25CB MOTOR OFF", "click = turn on"];
+    [cls, title, action] = ["off", "○ MOTOR OFF", "press to start"];
   }
   b.className = cls;
   b.disabled = cls === "unknown";
-  b.innerHTML = `<b>${title}</b><small>${hint}</small>`;
+  b.innerHTML = `<b>${title}</b><small>${action}</small>`;
 }
 
 function setMotor(want) {
