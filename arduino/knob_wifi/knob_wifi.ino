@@ -18,8 +18,10 @@
                            "P ..."  params in use, 1 Hz
                            "S hz=<FOC loop rate> rssi=<dBm>", 1 Hz
   Over UDP, replies go to whichever address last sent a packet. Over the
-  WebSocket (wss://SERVER_HOST/knob) the same lines flow both ways. With no
-  packets the knob keeps its last params.
+  WebSocket (wss://SERVER_HOST/knob) the same lines flow both ways. A laptop
+  sending UDP wins: the knob drops the WebSocket while UDP packets keep coming
+  and reconnects LOCAL_TIMEOUT_MS after they stop. With no packets the knob
+  keeps its last params.
 */
 #include <algorithm>
 #include <cmath>
@@ -51,6 +53,7 @@ constexpr uint16_t REPLY_PORT = 4211;
 constexpr char SERVER_HOST[] = "knob.rcdis.co";
 constexpr uint16_t SERVER_PORT = 443;
 constexpr char SERVER_PATH[] = "/knob";
+constexpr uint32_t LOCAL_TIMEOUT_MS = 3000;  // UDP silence before handing back to SERVER_HOST
 
 BLDCMotor motor(7);
 BLDCDriver6PWM driver(25, 26, 27, 14, 32, 33, ENABLE_PIN);
@@ -203,6 +206,8 @@ void initDisplay() {
 WiFiUDP udp;
 IPAddress peer;  // whoever last sent us a packet
 bool havePeer = false;
+uint32_t lastUdpMs = 0;
+bool localActive = false;  // a laptop on this WiFi is sending UDP; it wins over SERVER_HOST
 WebSocketsClient server;
 bool serverConnected = false;
 
@@ -270,7 +275,7 @@ void handlePacket(char* line) {
 }
 
 void send(const char* text, int length) {
-  if (havePeer) {
+  if (localActive) {
     udp.beginPacket(peer, REPLY_PORT);
     udp.write(reinterpret_cast<const uint8_t*>(text), length);
     udp.endPacket();
@@ -336,12 +341,24 @@ void netTask(void*) {
       buffer[length] = '\0';
       peer = udp.remoteIP();
       havePeer = true;
+      lastUdpMs = millis();
       handlePacket(buffer);
     }
 
-    if (SERVER_HOST[0] && WiFi.status() == WL_CONNECTED) server.loop();
+    const bool local = havePeer && millis() - lastUdpMs < LOCAL_TIMEOUT_MS;
+    if (local != localActive) {
+      localActive = local;
+      if (local) {
+        Serial.printf("Local server %s took over; leaving %s.\n", peer.toString().c_str(), SERVER_HOST);
+        if (serverConnected) server.disconnect();
+        serverConnected = false;
+      } else {
+        Serial.printf("Local server quiet; going back to %s.\n", SERVER_HOST);
+      }
+    }
+    if (SERVER_HOST[0] && !localActive && WiFi.status() == WL_CONNECTED) server.loop();
 
-    if ((havePeer || serverConnected) && WiFi.status() == WL_CONNECTED) {
+    if ((localActive || serverConnected) && WiFi.status() == WL_CONNECTED) {
       if (now - lastTelemetry >= 20) {
         lastTelemetry = now;
         Telemetry t;

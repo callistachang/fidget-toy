@@ -89,6 +89,9 @@ class Hub:
         self.transport: asyncio.DatagramTransport | None = None
         self.knob_addr: tuple[str, int] | None = None  # where we send
         self.knob_ws: WebSocket | None = None  # set while the knob is connected to /knob
+        # Local (UDP) server only: stop sending so the knob goes back to the hosted
+        # server after ~3 s. STOP still goes out, and takes the knob back.
+        self.released = False
         self.knob_seen: str | None = None  # where replies come from
         self.last_seen = 0.0
         self.packets = 0
@@ -97,6 +100,8 @@ class Hub:
     # knob side
 
     def send_knob(self, line: str):
+        if self.released and not self.knob_ws and line != "X":
+            return
         if self.knob_ws:
             asyncio.create_task(self._send_knob_ws(self.knob_ws, line))
         elif self.transport and self.knob_addr:
@@ -150,6 +155,8 @@ class Hub:
             "sending_to": "websocket" if self.knob_ws else (self.knob_addr[0] if self.knob_addr else None),
             "knob": self.knob_seen if alive else None,
             "pps": self.pps,
+            "link": "websocket" if self.knob_ws else "udp",
+            "released": self.released,
         }
 
     # browser side
@@ -185,7 +192,11 @@ class Hub:
             self.set_params(msg.get("params", {}))
         elif kind == "preset" and msg.get("name") in self.presets:
             self.set_params(self.presets[msg["name"]])
+        elif kind == "release":
+            self.released = bool(msg.get("on"))
+            self.broadcast(self.status())
         elif kind == "stop":
+            self.released = False
             for _ in range(3):  # UDP can drop; X is idempotent
                 self.send_knob("X")
         elif kind == "enable":
