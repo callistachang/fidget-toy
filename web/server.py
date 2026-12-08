@@ -1,6 +1,9 @@
 """Live tuning server for the haptic knob.
 
-browser --WebSocket /ws-- this server --UDP-- knob (knob_wifi.ino)
+browser --WebSocket /ws-- this server --UDP or WebSocket /knob-- knob (knob_wifi.ino)
+
+The knob dials out to /knob when it can reach this server (the hosted copy);
+on a laptop on the same WiFi, the server sends UDP to knob.local instead.
 
 Run:  uv run uvicorn server:app --host 0.0.0.0
       KNOB_HOST=<ip> uv run uvicorn server:app --host 0.0.0.0   (if knob.local does not resolve)
@@ -85,6 +88,7 @@ class Hub:
         self.sockets: set[WebSocket] = set()
         self.transport: asyncio.DatagramTransport | None = None
         self.knob_addr: tuple[str, int] | None = None  # where we send
+        self.knob_ws: WebSocket | None = None  # set while the knob is connected to /knob
         self.knob_seen: str | None = None  # where replies come from
         self.last_seen = 0.0
         self.packets = 0
@@ -93,19 +97,31 @@ class Hub:
     # knob side
 
     def send_knob(self, line: str):
-        if self.transport and self.knob_addr:
+        if self.knob_ws:
+            asyncio.create_task(self._send_knob_ws(self.knob_ws, line))
+        elif self.transport and self.knob_addr:
             self.transport.sendto(line.encode(), self.knob_addr)
 
-    def on_datagram(self, data: bytes, addr):
-        line = data.decode(errors="replace").strip()
+    async def _send_knob_ws(self, ws: WebSocket, line: str):
+        try:
+            await ws.send_text(line)
+        except Exception:
+            if self.knob_ws is ws:
+                self.knob_ws = None
+
+    def on_line(self, line: str, source: str):
+        line = line.strip()
         if not line:
             return
         self.packets += 1
         self.last_seen = time.monotonic()
-        if self.knob_seen != addr[0]:
-            self.knob_seen = addr[0]
-            self.knob_addr = (addr[0], KNOB_PORT)  # trust the source over DNS
+        self.knob_seen = source
         self.broadcast({"type": "line", "line": line})
+
+    def on_datagram(self, data: bytes, addr):
+        if self.knob_seen != addr[0]:
+            self.knob_addr = (addr[0], KNOB_PORT)  # trust the source over DNS
+        self.on_line(data.decode(errors="replace"), addr[0])
 
     async def resolve_loop(self):
         loop = asyncio.get_running_loop()
@@ -131,7 +147,7 @@ class Hub:
         return {
             "type": "status",
             "host": KNOB_HOST,
-            "sending_to": self.knob_addr[0] if self.knob_addr else None,
+            "sending_to": "websocket" if self.knob_ws else (self.knob_addr[0] if self.knob_addr else None),
             "knob": self.knob_seen if alive else None,
             "pps": self.pps,
         }
@@ -222,3 +238,22 @@ async def ws_endpoint(ws: WebSocket):
         pass
     finally:
         hub.sockets.discard(ws)
+
+
+@app.websocket("/knob")
+async def knob_endpoint(ws: WebSocket):
+    """The knob dials in here; lines flow both ways, same as the UDP protocol."""
+    await ws.accept()
+    hub.knob_ws = ws
+    source = f"{ws.client.host} (websocket)" if ws.client else "websocket"
+    print(f"Knob connected from {source}")
+    hub.send_knob(format_params(hub.params))
+    try:
+        while True:
+            hub.on_line(await ws.receive_text(), source)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if hub.knob_ws is ws:
+            hub.knob_ws = None
+        print("Knob disconnected")
