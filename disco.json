@@ -4,7 +4,8 @@
     "web": {
       "port": 8000,
       "image": "knob-tuner",
-      "volumes": [{ "name": "knob-data", "destinationPath": "/data" }]
+      "volumes": [{ "name": "knob-data", "destinationPath": "/data" }],
+      "publishedPorts": [{ "publishedAs": 4211, "fromContainerPort": 4211, "protocol": "udp" }]
     }
   },
   "images": {
