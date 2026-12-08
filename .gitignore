@@ -1,0 +1,6 @@
+private/
+.venv-tools/
+arduino/libraries
+secrets.h
+.venv/
+__pycache__/

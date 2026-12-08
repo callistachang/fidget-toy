@@ -1,0 +1,9 @@
+[project]
+name = "knob-tuner"
+version = "0.1.0"
+description = "Live tuning page for the WiFi haptic knob"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+]

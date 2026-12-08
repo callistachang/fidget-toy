@@ -1,0 +1,16 @@
+{
+  "version": "1.0",
+  "services": {
+    "web": {
+      "port": 8000,
+      "image": "knob-tuner",
+      "volumes": [{ "name": "knob-data", "destinationPath": "/data" }]
+    }
+  },
+  "images": {
+    "knob-tuner": {
+      "dockerfile": "web/Dockerfile",
+      "context": "web"
+    }
+  }
+}
