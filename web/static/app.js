@@ -11,6 +11,7 @@ const TRAIL = 30;
 let params = null;  // what we want (server's copy)
 let spec = [];
 let presets = {};
+let feel = null;    // the feel (preset) picked on the page
 let echo = null;    // params the knob says it is using
 let live = null;    // latest telemetry
 let loopHz = null;
@@ -23,8 +24,23 @@ let xTicks = [];    // x-axis tick positions, set in draw()
 
 function clamp(x, lo, hi) { return Math.min(Math.max(x, lo), hi); }
 
+function roundedWave(t, round) {
+  const s = Math.sin(t);
+  if (round < 0) {
+    const a = Math.abs(t);
+    const triangle = Math.sign(t) * (a <= Math.PI / 2 ? a : Math.PI - a);
+    return (1 + round) * s - round * triangle;
+  }
+  const g = 2.5 * round;
+  if (g < 1e-3) return s;
+  return Math.tanh(g * s) / Math.tanh(g);
+}
+
 function shapeVoltage(x, spacing, p) {
-  if (p.shape === 1) return -p.k * (spacing / TAU) * Math.sin(TAU * x / spacing);
+  if (p.shape === 1) {
+    const amplitude = Math.min(p.k * spacing / TAU, p.vmax);  // never clipped flat
+    return -amplitude * roundedWave(TAU * x / spacing, p.round ?? 0);
+  }
   if (p.shape === 2) { const edge = spacing / 6; return -p.k * clamp(x, -edge, edge); }
   return -p.k * x;
 }
@@ -52,12 +68,13 @@ function torqueAt(state, angle, velocity, p) {
     offset = angle - state.detent * spacing;
     const displacement = offset - clamp(offset, -p.dead, p.dead);
     const pastWall = stops && ((state.detent === p.hi && offset > 0) || (state.detent === p.lo && offset < 0));
+    // (Flywheel coasting depends on the flick's history, not on angle, so it
+    // isn't part of this standing-still curve; see updateCoast() in the firmware.)
     if (pastWall) {
       voltage = -p.kwall * displacement - p.d * velocity;
-    } else if (p.mode === 3 && Math.abs(velocity) > p.vstart) {
-      voltage = p.assist * velocity - Math.sign(velocity) * p.fric;
     } else {
-      voltage = shapeVoltage(displacement, spacing, p) - p.d * velocity;
+      // Rounded clicks skip the deadband so the wave stays one smooth sine.
+      voltage = shapeVoltage(p.shape === 1 ? offset : displacement, spacing, p) - p.d * velocity;
     }
   }
   return clamp(voltage, -p.vmax, p.vmax);
@@ -200,7 +217,7 @@ function send(msg) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg))
 
 function onMessage(m) {
   if (m.type === "state") {
-    params = m.params; spec = m.spec; presets = m.presets;
+    params = m.params; spec = m.spec; presets = m.presets; feel = m.feel;
     renderControls();
     scheduleDraw();
   } else if (m.type === "status") {
@@ -236,11 +253,14 @@ function onLine(line) {
 // toFixed without "-0.00"
 function fixed(x, digits) { const t = x.toFixed(digits); return Number(t) === 0 ? (0).toFixed(digits) : t; }
 
+// Each number is right-aligned in a fixed width (the font is monospace), so a
+// minus sign or an extra digit never shifts the text after it.
 function renderReadout() {
   const t = live;
+  const pad = (text, width) => String(text).padStart(width);
   document.getElementById("readout").textContent =
-    `click ${t.detent}   ${phaseText(t.angle * DEG)}°   ` +
-    `${fixed(t.velocity / TAU, 2)} turns/s   pull ${fixed(t.voltage, 2)} V`;
+    `click ${pad(t.detent, 4)}   ${pad(phaseText(t.angle * DEG), 5)}°   ` +
+    `${pad(fixed(t.velocity / TAU, 2), 6)} turns/s   pull ${pad(fixed(t.voltage, 2), 5)} V`;
 }
 
 function mismatches() {
@@ -277,52 +297,47 @@ function renderStatus() {
 }
 
 // ---------------------------------------------------------------- controls
-// Everything is shown in units you can feel: degrees, %, turns/s, ms.
-// mul converts the firmware value to what is shown; log makes the low end of a
-// slider roomy (0 at the far left, then log from `log` up to max).
+// Demo layout: pick a feel, then at most 2-3 settings, and only ones that
+// visibly change the plot. Picking a feel resets everything else to it.
 
-const MODES = [
-  { label: "Clicks", hint: "detents: the knob clicks from step to step" },
-  { label: "Spring", hint: "one centre; it always pulls back to where you switched it on" },
-  { label: "Free", hint: "no clicks, only damping" },
-  { label: "Flywheel", hint: "clicks when slow; flick it and it coasts" },
-];
+const FEELS = {
+  "Freewheel":      { settings: [] },
+  "Clicks":         { settings: ["n", "k", "shape"] },
+  "Waves":          { settings: ["n", "k"] },
+  "Boing":          { settings: ["k", "vmax"] },
+  "Fidget Spinner": { settings: ["n", "k"], note: "Try and spin, like a fidget spinner!" },
+  "Chiptune":       { settings: ["tone", "tvol", "tlen"], note: "You probably won't be able to hear it, it's very soft." },
+  "Haptics":        { settings: [], pulses: true },
+};
+
 const SHAPES = [
   { label: "Linear", hint: "pull grows steadily with distance" },
   { label: "Rounded", hint: "soft, sine-shaped clicks" },
   { label: "Notched", hint: "a sharp notch, then a flat hold" },
 ];
 
+// mul converts the firmware value to what is shown.
 const CONTROLS = {
-  n:      { label: "Clicks per turn", hint: "how many clicks in one full turn", digits: 0 },
-  k:      { label: "Strength", hint: "how hard each click pulls back", digits: 1 },
-  d:      { label: "Damping", hint: "resists fast turning and stops wobble", digits: 3, log: 0.001 },
-  kwall:  { label: "Wall strength", hint: "how hard the end stops push back", digits: 1 },
-  assist: { label: "Spin assist", hint: "pushes along with a flick. Too much and it spins by itself: stop the motor", digits: 3, log: 0.001 },
-  fric:   { label: "Coast drag", hint: "steady drag that brings a spin to a stop", digits: 2 },
-  vstart: { label: "Coast above", unit: "turns/s", mul: 1 / TAU, hint: "spin faster than this and it coasts instead of clicking", digits: 2 },
-  snap:   { label: "Snap point", unit: "%", mul: 100, hint: "how far towards the next click before it jumps over (50% = halfway)", digits: 0 },
-  dead:   { label: "Deadband", unit: "°", mul: DEG, hint: "slack around each click where nothing pulls", digits: 1 },
-  vmax:   { label: "Max pull", unit: "%", mul: 100 / 1.4, hint: "caps every force; lower is gentler", digits: 0 },
-  tf:     { label: "Speed smoothing", unit: "ms", mul: 1000, hint: "higher = smoother damping but laggier", digits: 0 },
+  n:    { label: "Clicks per turn", hint: "how many clicks in one full turn", digits: 0 },
+  k:    { label: "Strength", hint: "how hard it pulls back", digits: 1 },
+  round: { label: "Roundness", unit: "%", mul: 100, hint: "-100 pointy, 0 pure sine, +100 flat-topped", digits: 0 },
+  tone: { label: "Pitch", unit: "Hz", hint: "note of the first click; the rest climb do re mi fa sol la ti do", digits: 0 },
+  tvol: { label: "Volume", unit: "%", mul: 100 / 2.5, hint: "how loud each note buzzes", digits: 0 },
+  tlen: { label: "Note length", unit: "ms", hint: "how long each note rings", digits: 0 },
+  vmax: { label: "Max pull", unit: "%", mul: 100 / 1.4, hint: "caps the force; lower is gentler", digits: 0 },
 };
-const MAIN = ["n", "k", "d"];
-const FLYWHEEL = ["assist", "fric", "vstart"];
-const FINE = ["snap", "dead", "vmax", "tf"];
+
+// WebHaptics patterns (https://haptics.lochie.me/); the firmware plays them on
+// "H 1|2|3|4" and the page only ever triggers them from these buttons.
+// pulses: [start ms, duration ms, intensity 0..1], buzzed at 100 Hz.
+const PULSES = [
+  { n: 1, label: "Success", hint: "a soft tick, then a firm one", pulses: [[0, 30, 0.5], [90, 40, 1]] },
+  { n: 2, label: "Nudge", hint: "a long push, then a light tap", pulses: [[0, 80, 0.8], [160, 50, 0.3]] },
+  { n: 3, label: "Error", hint: "four quick taps", pulses: [[0, 40, 0.7], [80, 40, 0.7], [160, 40, 0.9], [240, 50, 0.6]] },
+  { n: 4, label: "Buzz", hint: "one long, full-strength buzz", pulses: [[0, 1000, 1]] },
+];
 
 function specOf(key) { return spec.find((s) => s.key === key); }
-function applies(key) { const s = specOf(key); return s && s.modes.includes(params.mode); }
-
-// slider position <-> firmware value
-function toSlider(c, s, v) {
-  if (!c.log) return v;
-  if (v <= 0) return 0;
-  return 0.02 + 0.98 * Math.log(v / c.log) / Math.log(s.max / c.log);
-}
-function fromSlider(c, s, x) {
-  if (!c.log) return x;
-  return x < 0.02 ? 0 : c.log * Math.pow(s.max / c.log, (x - 0.02) / 0.98);
-}
 function shown(c, v) { return (v * (c.mul || 1)).toFixed(c.digits); }
 
 let pending = {};
@@ -333,7 +348,6 @@ function setParam(key, value) {
   if (!flushTimer) flushTimer = setTimeout(() => { send({ type: "params", params: pending }); pending = {}; flushTimer = null; }, 30);
   scheduleDraw();
 }
-function setParams(values) { for (const [k, v] of Object.entries(values)) setParam(k, v); renderControls(); }
 
 function h(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
@@ -346,56 +360,144 @@ function h(tag, attrs = {}, ...children) {
   return e;
 }
 
-function section(title, ...children) { return h("div", { class: "section" }, title ? h("div", { class: "title" }, title) : null, ...children); }
+// ---------------------------------------------------------------- pulse wave
+// In Haptics the angle plot says nothing, so the big plot shows the pattern
+// instead: pull (V) over time. Idle, it shows the last pattern dimmed; press
+// one and a playhead sweeps across in real time as the knob plays it.
 
-function segmented(items, active, onPick, fill = true) {
-  return h("div", { class: fill ? "seg fill" : "seg" },
+const PULSE_VOLTS = 2.5; // the firmware's PULSE_VOLTAGE_LIMIT: 100% Pulse strength
+const waveCanvas = document.getElementById("wave");
+let shownPattern = PULSES[0];
+let waveStart = null; // performance.now() when the shown pattern started playing
+
+function patternEnd(pattern) { return Math.max(...pattern.pulses.map(([start, dur]) => start + dur)); }
+
+// pull of the pattern at t ms, -1..1 (before Pulse strength)
+function waveAt(pattern, t) {
+  const pulse = pattern.pulses.find(([start, dur]) => t >= start && t < start + dur);
+  return pulse ? pulse[2] * Math.sin((TAU * (t - pulse[0])) / 10) : 0;
+}
+
+function playPulse(pattern) {
+  send({ type: "pulse", n: pattern.n });
+  shownPattern = pattern;
+  waveStart = performance.now();
+  requestAnimationFrame(drawWave);
+}
+
+function niceStep(span, ticks) {
+  const raw = span / ticks, mag = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw);
+}
+
+function drawWave(now = performance.now()) {
+  if (feel !== "Haptics") return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = waveCanvas.clientWidth, ht = waveCanvas.clientHeight;
+  if (!w || !ht) return;
+  if (waveCanvas.width !== Math.round(w * dpr) || waveCanvas.height !== Math.round(ht * dpr)) {
+    waveCanvas.width = Math.round(w * dpr); waveCanvas.height = Math.round(ht * dpr);
+  }
+  const g = waveCanvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, ht);
+  g.font = "11px ui-monospace, Menlo, monospace";
+
+  const pattern = shownPattern, end = patternEnd(pattern);
+  const t = waveStart === null ? -1 : now - waveStart;
+  const L = 58, R = w - 12, T = 34, B = ht - 40;           // plot area
+  const x = (ms) => L + ((R - L) * ms) / end;
+  const y = (v) => (T + B) / 2 - ((B - T) / 2) * (v / (PULSE_VOLTS * 1.05));
+
+  // grid, axes and labels, styled like the angle plot
+  g.fillStyle = DIM; g.strokeStyle = GRID; g.lineWidth = 1;
+  g.textAlign = "right"; g.textBaseline = "middle";
+  for (const v of [-PULSE_VOLTS, 0, PULSE_VOLTS]) {
+    g.strokeStyle = v === 0 ? DIM : GRID;
+    g.beginPath(); g.moveTo(L, y(v) + 0.5); g.lineTo(R, y(v) + 0.5); g.stroke();
+    g.fillText(v === 0 ? "0" : v.toFixed(1), L - 8, y(v));
+  }
+  g.textAlign = "center"; g.textBaseline = "top";
+  const step = niceStep(end, 8);
+  for (let ms = 0; ms <= end + 1e-6; ms += step) {
+    g.strokeStyle = GRID;
+    g.beginPath(); g.moveTo(x(ms) + 0.5, T); g.lineTo(x(ms) + 0.5, B); g.stroke();
+    g.fillText(String(ms), x(ms), B + 6);
+  }
+  g.fillText("time after you press it (ms)", (L + R) / 2, B + 22);
+  g.save(); g.translate(16, (T + B) / 2); g.rotate(-Math.PI / 2); g.fillText("pull (V)", 0, -6); g.restore();
+  g.textAlign = "left"; g.fillStyle = ACCENT;
+  g.fillText(`${pattern.label.toLowerCase()} · ${end} ms`, L + 6, 10);
+
+  // the wave as one continuous line (4 samples per pixel), dim, then the part
+  // already played drawn again on top in bright
+  const amp = PULSE_VOLTS * (params ? params.fxgain : 1);
+  const trace = () => {
+    g.beginPath();
+    for (let px = L; px <= R; px += 0.25) {
+      const v = waveAt(pattern, ((px - L) / (R - L)) * end) * amp;
+      px === L ? g.moveTo(px, y(v)) : g.lineTo(px, y(v));
+    }
+    g.stroke();
+  };
+  g.lineWidth = 1.5;
+  g.strokeStyle = DIM;
+  trace();
+  if (t >= 0) {
+    g.save();
+    g.beginPath(); g.rect(L, 0, Math.max(0, x(Math.min(t, end)) - L), ht); g.clip();
+    g.strokeStyle = ACCENT;
+    trace();
+    g.restore();
+  }
+  if (t >= 0 && t <= end) { g.fillStyle = "#fff"; g.fillRect(Math.min(R - 2, x(t)), T, 2, B - T); }
+
+  if (t >= 0 && t < end + 300) requestAnimationFrame(drawWave);
+  else if (t >= end + 300 && waveStart !== null) { waveStart = null; drawWave(); } // back to dim
+}
+new ResizeObserver(() => drawWave()).observe(waveCanvas);
+
+// Haptics swaps the angle plot for the wave.
+function showPlotFor(name) {
+  document.querySelector(".plot").classList.toggle("haptics", name === "Haptics");
+  drawWave();
+}
+
+function segmented(items, active, onPick, cls = "seg fill") {
+  return h("div", { class: cls },
     ...items.map((it, i) => h("button", { class: active(i) ? "on" : "", title: it.hint || "", onclick: () => onPick(i) }, it.label)));
 }
 
 function slider(key) {
   const c = CONTROLS[key], s = specOf(key);
-  const range = h("input", { type: "range", min: c.log ? 0 : s.min, max: c.log ? 1 : s.max, step: c.log ? "any" : s.step, "data-key": key, "data-role": "slider" });
+  const range = h("input", { type: "range", min: s.min, max: s.max, step: s.step, "data-key": key, "data-role": "slider" });
   const box = h("input", { type: "number", step: "any", "data-key": key, "data-role": "box" });
-  range.value = toSlider(c, s, params[key]);
+  range.value = params[key];
   box.value = shown(c, params[key]);
-  range.oninput = () => {
-    let v = fromSlider(c, s, +range.value);
-    if (c.log && v > 0) v = Number(v.toPrecision(2));
-    v = clamp(v, s.min, s.max);
-    box.value = shown(c, v);
-    setParam(key, v);
-  };
+  range.oninput = () => { const v = clamp(+range.value, s.min, s.max); box.value = shown(c, v); setParam(key, v); };
   box.onchange = () => {
     const v = clamp(+box.value / (c.mul || 1), s.min, s.max);
     if (!isFinite(v)) return;
-    box.value = shown(c, v);
-    range.value = toSlider(c, s, v);
-    setParam(key, v);
+    box.value = shown(c, v); range.value = v; setParam(key, v);
   };
   return h("div", { class: "ctl" },
     h("div", { class: "top" }, h("label", { title: c.hint }, c.label), box, h("span", { class: "unit" }, c.unit || "")),
     range);
 }
 
-function stepper(key, min, max) {
-  const box = h("input", { type: "number", step: 1, "data-key": key, "data-role": "box" });
-  box.value = params[key];
-  const set = (v) => {
-    v = clamp(Math.round(v), min, max);
-    box.value = v;
-    // keep lo <= hi so the stops stay on
-    if (key === "lo" && v > params.hi) setParam("hi", v);
-    if (key === "hi" && v < params.lo) setParam("lo", v);
-    setParam(key, v);
-    renderControls();
-  };
-  box.onchange = () => set(+box.value);
-  return [h("button", { onclick: () => set(params[key] - 1), title: "one click less" }, "−"), box,
-          h("button", { onclick: () => set(params[key] + 1), title: "one click more" }, "+")];
+function setting(key) {
+  if (key !== "shape") return slider(key);
+  const picker = h("div", { class: "ctl" }, h("div", { class: "top" }, h("label", { title: "shape of each click" }, "Click shape")),
+    segmented(SHAPES, (i) => i === params.shape, (i) => { setParam("shape", i); renderControls(); }));
+  // Rounded clicks get a Roundness slider right under the picker.
+  return params.shape === 1 ? h("div", {}, picker, slider("round")) : picker;
 }
 
-function matchesPreset(p) { return Object.keys(p).every((k) => Math.abs(p[k] - params[k]) < 1e-6); }
+function pickFeel(name) {
+  feel = name;
+  send({ type: "preset", name });
+  renderControls();
+}
 
 function renderControls() {
   const panel = document.getElementById("panel");
@@ -404,43 +506,25 @@ function renderControls() {
   if (panel.dataset.layout === layoutKey()) {
     for (const input of panel.querySelectorAll("[data-key]")) {
       if (input === focused) continue;
-      const key = input.dataset.key, c = CONTROLS[key];
-      if (input.dataset.role === "slider") input.value = toSlider(c, specOf(key), params[key]);
-      else input.value = c ? shown(c, params[key]) : params[key];
+      const key = input.dataset.key;
+      input.value = input.dataset.role === "slider" ? params[key] : shown(CONTROLS[key], params[key]);
     }
-    for (const b of panel.querySelectorAll(".presets button")) b.classList.toggle("on", matchesPreset(presets[b.textContent]));
     return;
   }
   panel.dataset.layout = layoutKey();
-  const p = params;
-  const clicky = p.mode === 0 || p.mode === 3;
-  const stops = p.lo <= p.hi;
-  const pick = (key) => (i) => { setParam(key, i); renderControls(); };
-
-  const sections = [
-    section("Feel",
-      segmented(MODES, (i) => i === p.mode, pick("mode")),
-      h("div", { class: "seg presets", style: "margin-top:8px" },
-        ...Object.keys(presets).map((name) => h("button", {
-          class: matchesPreset(presets[name]) ? "on" : "", title: "load this preset",
-          onclick: () => send({ type: "preset", name }),
-        }, name)))),
-    section(null, ...MAIN.filter(applies).map(slider),
-      clicky ? h("div", { class: "ctl" }, h("div", { class: "top" }, h("label", { title: "shape of each click" }, "Click shape")),
-        segmented(SHAPES, (i) => i === p.shape, pick("shape"))) : null),
-    clicky ? section("End stops",
-      segmented([{ label: "Off", hint: "turn forever" }, { label: "On", hint: "walls at the first and last click" }],
-        (i) => i === (stops ? 1 : 0),
-        (i) => setParams(i ? { lo: 0, hi: 10 } : { lo: 1, hi: 0 })),
-      stops ? h("div", { class: "stops" }, "from click", ...stepper("lo", -999, 999), "to", ...stepper("hi", -999, 999)) : null,
-      stops ? slider("kwall") : null) : null,
-    p.mode === 3 ? section("Coasting", ...FLYWHEEL.map(slider)) : null,
-    section("Fine tuning", ...FINE.filter(applies).map(slider)),
-  ];
-  panel.replaceChildren(...sections.filter(Boolean));
+  const info = FEELS[feel];
+  showPlotFor(feel);
+  panel.replaceChildren(...[
+    h("div", { class: "feels" }, ...Object.keys(presets).map((name) =>
+      h("button", { class: name === feel ? "on" : "", onclick: () => pickFeel(name) }, name))),
+    info && info.note ? h("p", { class: "note" }, info.note) : null,
+    info && info.pulses ? h("div", { class: "seg fill pulses" }, ...PULSES.map((pattern) =>
+      h("button", { title: pattern.hint, onclick: () => playPulse(pattern) }, `▶ ${pattern.label}`))) : null,
+    ...(info ? info.settings.map(setting) : []),
+  ].filter(Boolean));
 }
 
-function layoutKey() { return `${params.mode}/${params.lo <= params.hi}/${spec.length}/${Object.keys(presets).join()}/${params.shape}`; }
+function layoutKey() { return `${feel}/${params.shape}/${Object.keys(presets).join()}/${spec.length}`; }
 
 // ---------------------------------------------------------------- motor
 // One button. Its look always comes from what the knob reports, never from

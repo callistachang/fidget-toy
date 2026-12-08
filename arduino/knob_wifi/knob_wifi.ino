@@ -14,6 +14,8 @@
   Protocol (one plain-text line per UDP packet or WebSocket message):
     laptop -> knob :4210   "P mode=0 n=8 k=7.5 ..."  set params (any subset)
                            "X"  disable driver now      "E"  re-enable
+                           "H 1|2|3|4"  play a WebHaptics pulse now: success, nudge, error, buzz
+                           (with tone > 0, each click also plays a chiptune note)
     knob -> laptop :4211   "T <ms> <angle> <vel> <volt> <detent> <enabled> <spring center>" 50 Hz
                            "P ..."  params in use, 1 Hz
                            "S hz=<FOC loop rate> rssi=<dBm>", 1 Hz
@@ -35,10 +37,15 @@
 #include <WiFiUdp.h>
 #include <WebSocketsClient.h>
 #include <Wire.h>
+#include "HapticPlayback.h"
 #include "secrets.h"
 
 constexpr int ENABLE_PIN = 23;
-constexpr float MOTOR_VOLTAGE_LIMIT = 1.4f;
+// Encoder I2C clock. The encoder read is most of each FOC loop, so this sets
+// the loop rate, which is also the sample rate of chiptune notes.
+constexpr uint32_t I2C_CLOCK_HZ = 400000;
+constexpr float MOTOR_VOLTAGE_LIMIT = 1.4f;  // clicks, springs, flywheel (vmax tops out here)
+constexpr float PULSE_VOLTAGE_LIMIT = 2.5f;  // brief WebHaptics pulses only; the motor's hard cap
 constexpr int LCD_SCK = 13;
 constexpr int LCD_MOSI = 19;
 constexpr int LCD_CS = 4;
@@ -70,7 +77,7 @@ enum Shape { SHAPE_LINEAR = 0, SHAPE_SINE = 1, SHAPE_NOTCH = 2 };
 // are rounded on receipt.
 struct Params {
   float mode = MODE_DETENTS;
-  float n = 8;           // clicks per turn
+  float n = 6;           // clicks per turn
   float k = 7.5f;        // stiffness V/rad
   float d = 0.015f;      // damping V/(rad/s)
   float snap = 0.55f;    // fraction of a step before snapping
@@ -78,11 +85,16 @@ struct Params {
   float vmax = 1.4f;     // output cap V
   float tf = 0.02f;      // velocity low-pass s
   float shape = SHAPE_LINEAR;
+  float round = 0;       // rounded clicks: -1 pointy (triangle), 0 pure sine, 1 flat-topped
   float lo = 1, hi = 0;  // end stops (detent index); lo > hi means none
   float kwall = 20;      // wall stiffness V/rad
-  float assist = 0.01f;  // flywheel: V per rad/s pushed along with motion
-  float fric = 0.15f;    // flywheel: constant drag V
+  float assist = 0.05f;  // flywheel: V per rad/s of lag behind the virtual flywheel
+  float decel = 20;      // flywheel: how fast the virtual flywheel slows, rad/s^2
   float vstart = 6;      // flywheel engages above this speed, rad/s
+  float fxgain = 1;      // WebHaptics pulse strength, fraction of PULSE_VOLTAGE_LIMIT
+  float tone = 0;        // chiptune: pitch of click 0 in Hz; 0 = silent clicks
+  float tvol = 1;        // chiptune: note loudness, V of square wave
+  float tlen = 120;      // chiptune: note length ms (fades out over it)
 };
 
 struct Field {
@@ -103,12 +115,17 @@ constexpr Field FIELDS[] = {
   {"vmax", &Params::vmax, 0, MOTOR_VOLTAGE_LIMIT, false},
   {"tf", &Params::tf, 0.001f, 0.2f, false},
   {"shape", &Params::shape, 0, 2, true},
+  {"round", &Params::round, -1, 1, false},
   {"lo", &Params::lo, -999, 999, true},
   {"hi", &Params::hi, -999, 999, true},
   {"kwall", &Params::kwall, 0, 60, false},
-  {"assist", &Params::assist, 0, 0.1f, false},
-  {"fric", &Params::fric, 0, MOTOR_VOLTAGE_LIMIT, false},
+  {"assist", &Params::assist, 0, 0.3f, false},
+  {"decel", &Params::decel, 0.5f, 300, false},
   {"vstart", &Params::vstart, 0.5f, 50, false},
+  {"fxgain", &Params::fxgain, 0, 1, false},
+  {"tone", &Params::tone, 0, 400, false},
+  {"tvol", &Params::tvol, 0, PULSE_VOLTAGE_LIMIT, false},
+  {"tlen", &Params::tlen, 10, 500, false},
 };
 
 struct Telemetry {
@@ -129,6 +146,7 @@ uint32_t sharedParamsVersion = 0;
 Telemetry sharedTelemetry;
 volatile bool stopRequested = false;
 volatile bool enableRequested = false;
+volatile int pulseRequested = 0;  // WebHaptics pattern to play now: 1 success, 2 nudge, 3 error, 4 buzz
 
 // ---------------------------------------------------------------- display
 
@@ -271,6 +289,7 @@ void handlePacket(char* line) {
       stopRequested = true;
       break;
     case 'E': enableRequested = true; break;
+    case 'H': pulseRequested = std::clamp(atoi(line + 1), 1, 4); break;
   }
 }
 
@@ -407,7 +426,7 @@ void setup() {
   xTaskCreatePinnedToCore(netTask, "net", 8192, nullptr, 1, nullptr, 0);
 
   // Check that the encoder responds before enabling the motor.
-  if (!Wire.begin(21, 22, 100000)) {
+  if (!Wire.begin(21, 22, I2C_CLOCK_HZ)) {
     return stop("Encoder init failed.");
   }
   Wire.setTimeOut(25);
@@ -430,7 +449,7 @@ void setup() {
   // motor configuration
   motor.linkDriver(&driver);
   motor.linkSensor(&encoder);
-  motor.updateVoltageLimit(MOTOR_VOLTAGE_LIMIT);
+  motor.updateVoltageLimit(PULSE_VOLTAGE_LIMIT);  // calculateVoltage keeps the rest under vmax
   motor.voltage_sensor_align = 1.0f;
   motor.torque_controller = TorqueControlType::voltage;
   motor.controller = MotionControlType::torque;
@@ -449,12 +468,35 @@ void setup() {
   ready = true;
 }
 
+// One click's hump, for phase t in [-pi, pi] (a whole step). Always slope 1 at
+// the center, so round never changes how stiff the click feels at rest.
+//   round < 0: blend towards a triangle, peaking sharply at a quarter step
+//   round = 0: a pure sine
+//   round > 0: squash the sine with tanh into a flat top that holds its pull
+//              across most of the step (up to ~2.5x stiffer at the center)
+float roundedWave(float t, float round) {
+  const float s = sinf(t);
+  if (round < 0) {
+    const float a = std::abs(t);
+    const float triangle = std::copysign(a <= _PI_2 ? a : _PI - a, t);
+    return (1 + round) * s - round * triangle;
+  }
+  const float g = 2.5f * round;
+  if (g < 1e-3f) return s;
+  return tanhf(g * s) / tanhf(g);
+}
+
 // Restoring torque for displacement x (past the deadband) from a detent.
 float shapeVoltage(float x, float spacing, const Params& p) {
   switch (static_cast<int>(p.shape)) {
-    case SHAPE_SINE:
-      // Same slope as linear at the center, rounded tops.
-      return -p.k * (spacing / _2PI) * sinf(_2PI * x / spacing);
+    case SHAPE_SINE: {
+      // Same slope as linear at the center; round picks the hump's shape. The
+      // peak is held under vmax so the wave is never clipped flat. Callers pass
+      // the raw offset (no deadband): the wave repeats every click, so the
+      // curve is one smooth wave all the way round, whichever click is current.
+      const amplitude = std::min(p.k * spacing / _2PI, p.vmax);
+      return -amplitude * roundedWave(_2PI * x / spacing, p.round);
+    }
     case SHAPE_NOTCH: {
       // Full stiffness close in, then a constant hold.
       const float edge = spacing / 6;
@@ -465,7 +507,28 @@ float shapeVoltage(float x, float spacing, const Params& p) {
   }
 }
 
-float calculateVoltage(int& detent, float springCenter, float angle, float velocity, const Params& p) {
+// Flywheel coasting. A flick above vstart sets a virtual flywheel spinning at
+// that speed, and it slows by decel every second. The motor only pulls the
+// real knob towards the flywheel's speed (never past it), so a coast always
+// ends: once the flywheel is below vstart, or the knob is grabbed, the clicks
+// take over again. Returns whether the knob is coasting.
+bool updateCoast(float& coast, float velocity, float dt, const Params& p) {
+  if (coast == 0) {
+    if (std::abs(velocity) <= p.vstart) return false;
+    coast = velocity;
+  }
+  const float dir = std::copysign(1.0f, coast);
+  coast -= dir * p.decel * dt;
+  if (velocity * dir > coast * dir) coast = velocity;  // flicked again, faster
+  if (coast * dir < p.vstart || velocity * dir < 0.5f * p.vstart) {
+    coast = 0;  // spun down, or grabbed
+    return false;
+  }
+  return true;
+}
+
+float calculateVoltage(int& detent, float& coast, float springCenter, float angle, float velocity,
+                       float dt, const Params& p) {
   if (!std::isfinite(angle) || !std::isfinite(velocity)) {
     return 0.0f;
   }
@@ -503,12 +566,13 @@ float calculateVoltage(int& detent, float springCenter, float angle, float veloc
     const bool pastWall = stops && ((detent == hi && offset > 0) || (detent == lo && offset < 0));
 
     if (pastWall) {
+      coast = 0;
       voltage = (-p.kwall * displacement) - (p.d * velocity);
-    } else if (mode == MODE_FLYWHEEL && std::abs(velocity) > p.vstart) {
-      // push along with the motion, minus a steady drag: coasts, then stops
-      voltage = (p.assist * velocity) - std::copysign(p.fric, velocity);
+    } else if (mode == MODE_FLYWHEEL && updateCoast(coast, velocity, dt, p)) {
+      voltage = p.assist * (coast - velocity);
     } else {
-      voltage = shapeVoltage(displacement, spacing, p) - (p.d * velocity);
+      const sine = static_cast<int>(p.shape) == SHAPE_SINE;
+      voltage = shapeVoltage(sine ? offset : displacement, spacing, p) - (p.d * velocity);
     }
   }
 
@@ -521,10 +585,70 @@ uint32_t loopCount = 0;
 uint32_t loopWindowStart = 0;
 uint32_t loopHz = 0;
 
+float coastSpeed = 0;  // virtual flywheel speed, rad/s; 0 when not coasting
+uint32_t lastLoopUs = 0;
+HapticPlayback playback;
+
 int wrap(int value, int n) { return (value % n + n) % n; }
+
+// WebHaptics pulse, played only when the page asks ("H <n>"), in any mode.
+// It is a 100 Hz buzz on top of whatever the knob is doing; while it plays the
+// pull is squeezed to leave room for both halves of the buzz, as in
+// closed_loop_i2c_haptics.
+float addPulse(float voltage, uint32_t nowUs) {
+  if (const int request = pulseRequested) {
+    pulseRequested = 0;
+    static constexpr Preset patterns[] = {Preset::Success, Preset::Nudge, Preset::Error, Preset::Buzz};
+    playback.start(patterns[request - 1], nowUs);
+  }
+  const auto pulse = playback.sample(nowUs);
+  if (pulse.intensity <= 0) return voltage;
+  // Pulses get their own, higher cap: at full strength they reach
+  // PULSE_VOLTAGE_LIMIT, nearly twice what a click can. The click's pull
+  // (still under vmax) is squeezed into whatever room the buzz leaves.
+  const float peak = PULSE_VOLTAGE_LIMIT * params.fxgain * pulse.intensity;
+  const float room = std::max(0.0f, PULSE_VOLTAGE_LIMIT - peak);
+  voltage = std::clamp(voltage, -room, room) + PULSE_VOLTAGE_LIMIT * params.fxgain * pulse.amplitude;
+  return std::clamp(voltage, -PULSE_VOLTAGE_LIMIT, PULSE_VOLTAGE_LIMIT);
+}
+
+// Chiptune. With tone > 0, every new click plays a short square-wave note
+// through the motor coils, which buzz like a tiny speaker. Clicks walk up a
+// major scale from tone (do re mi fa sol la ti do), so a turn plays a melody. The wave
+// is symmetric, so it adds no net torque; like a pulse it gets the higher cap
+// and squeezes the click's pull into the room left. The FOC loop is the sample
+// rate: notes well under half the loop rate ("motor loop" on the page) sound
+// cleanest, higher ones get gritty, which suits chiptune anyway.
+constexpr int MAJOR[] = {0, 2, 4, 5, 7, 9, 11};  // do re mi fa sol la ti, semitones above do
+float noteHz = 0;  // 0 when no note is playing
+uint32_t noteStartUs = 0;
+
+void startNote(int click, uint32_t nowUs) {
+  const int octave = click / 7, degree = click % 7;  // click is already 0..n-1
+  noteHz = std::min(params.tone * exp2f((12 * octave + MAJOR[degree]) / 12.0f), 4000.0f);
+  noteStartUs = nowUs;
+}
+
+float addNote(float voltage, uint32_t nowUs) {
+  if (noteHz <= 0) return voltage;
+  const uint32_t elapsed = nowUs - noteStartUs;
+  const float length = params.tlen * 1000;
+  if (elapsed >= length) {
+    noteHz = 0;
+    return voltage;
+  }
+  const float amp = params.tvol * (1 - elapsed / length);  // linear fade, a classic chip "pluck"
+  const float cycles = elapsed * 1e-6f * noteHz;
+  const float square = (cycles - floorf(cycles)) < 0.5f ? amp : -amp;
+  const float room = std::max(0.0f, PULSE_VOLTAGE_LIMIT - amp);
+  return std::clamp(std::clamp(voltage, -room, room) + square, -PULSE_VOLTAGE_LIMIT, PULSE_VOLTAGE_LIMIT);
+}
 
 // Hold the knob where it is now: nearest click, spring centered right here.
 void recenter() {
+  coastSpeed = 0;
+  playback.cancel();
+  noteHz = 0;
   const float angle = motor.shaftAngle() - origin;
   detent = static_cast<int>(lroundf(angle / (_2PI / params.n)));
   springCenter = angle;
@@ -568,7 +692,18 @@ void loop() {
   const float angle = motor.shaftAngle() - origin;
   const float velocity = motor.shaftVelocity();
   const int previousDetent = detent;
-  const float voltage = motor.enabled ? calculateVoltage(detent, springCenter, angle, velocity, params) : 0.0f;
+  const uint32_t nowUs = micros();
+  const float dt = std::min((nowUs - lastLoopUs) * 1e-6f, 0.01f);
+  lastLoopUs = nowUs;
+  float voltage = 0.0f;
+  if (motor.enabled) {
+    voltage = calculateVoltage(detent, coastSpeed, springCenter, angle, velocity, dt, params);
+    if (detent != previousDetent && params.tone > 0) {
+      startNote(wrap(detent, static_cast<int>(params.n)), nowUs);
+    }
+    voltage = addPulse(voltage, nowUs);
+    voltage = addNote(voltage, nowUs);
+  }
   motor.move(voltage);
 
   const uint32_t now = millis();

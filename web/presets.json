@@ -1,7 +1,9 @@
 {
-  "clicky": {"mode": 0, "n": 12, "k": 12, "d": 0.01, "snap": 0.55, "dead": 0.005, "shape": 2},
-  "smooth": {"mode": 0, "n": 24, "k": 5, "d": 0.025, "snap": 0.55, "dead": 0, "shape": 1},
-  "volume 0-10": {"mode": 0, "n": 20, "k": 8, "d": 0.015, "lo": 0, "hi": 10, "kwall": 25, "shape": 0},
-  "flick wheel": {"mode": 3, "n": 24, "k": 5, "d": 0.01, "shape": 1, "assist": 0.01, "fric": 0.15, "vstart": 6},
-  "spring": {"mode": 1, "k": 4, "d": 0.02, "dead": 0.01}
+  "Freewheel": {"mode": 2, "d": 0},
+  "Clicks": {"mode": 0, "n": 6, "k": 12, "d": 0.01, "snap": 0.55, "dead": 0.005, "shape": 2},
+  "Waves": {"mode": 0, "n": 8, "k": 10, "d": 0.01, "snap": 0.55, "dead": 0, "shape": 1, "round": 0, "vmax": 1.4},
+  "Boing": {"mode": 1, "k": 1.2, "d": 0.02, "dead": 0.01},
+  "Fidget Spinner": {"mode": 3, "n": 6, "k": 4, "d": 0.02, "snap": 0.55, "dead": 0.01, "shape": 0, "assist": 0.15, "decel": 3, "vstart": 6},
+  "Chiptune": {"mode": 0, "n": 8, "k": 6, "d": 0.01, "snap": 0.55, "dead": 0.005, "shape": 1, "tone": 262, "tvol": 2, "tlen": 150},
+  "Haptics": {"mode": 1, "k": 3, "d": 0.02, "dead": 0.01, "fxgain": 1}
 }

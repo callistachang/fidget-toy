@@ -32,18 +32,23 @@ LISTEN_PORT = 4211  # knob replies here
 # key, default, min, max, step, unit, hint, modes it matters in
 # (0 detents, 1 spring, 2 free, 3 flywheel). Ranges match FIELDS in knob_wifi.ino.
 SPEC = [
-    ("n", 8, 2, 64, 1, "/turn", "clicks per turn", [0, 3]),
+    ("n", 6, 2, 64, 1, "/turn", "clicks per turn", [0, 3]),
     ("k", 7.5, 0, 30, 0.1, "V/rad", "stiffness: how hard each click pulls back", [0, 1, 3]),
     ("d", 0.015, 0, 0.2, 0.001, "V/(rad/s)", "damping: resists speed, kills wobble", [0, 1, 2, 3]),
     ("snap", 0.55, 0.5, 0.95, 0.01, "step", "how far past halfway before it jumps to the next click", [0, 3]),
     ("dead", 0.01745, 0, 0.2, 0.001, "rad", "deadband: slack around each center with no pull", [0, 1, 3]),
     ("shape", 0, 0, 2, 1, "", "0 linear, 1 sine (rounded), 2 notch (sharp then flat)", [0, 3]),
+    ("round", 0, -1, 1, 0.05, "", "rounded clicks: -1 pointy, 0 pure sine, 1 flat-topped", [0, 3]),
     ("lo", 1, -999, 999, 1, "click", "first click inside the end stops", [0, 3]),
     ("hi", 0, -999, 999, 1, "click", "last click inside the end stops", [0, 3]),
     ("kwall", 20, 0, 60, 0.5, "V/rad", "wall stiffness past the end stops", [0, 3]),
-    ("assist", 0.01, 0, 0.1, 0.001, "V/(rad/s)", "flywheel: push along with the spin (too much and it spins on its own: STOP)", [3]),
-    ("fric", 0.15, 0, 1.4, 0.01, "V", "flywheel: steady drag so it coasts to a stop", [3]),
+    ("assist", 0.05, 0, 0.3, 0.005, "V/(rad/s)", "flywheel: how hard it keeps a flick spinning", [3]),
+    ("decel", 20, 0.5, 300, 0.5, "rad/s^2", "flywheel: how fast a coast slows down", [3]),
     ("vstart", 6, 0.5, 50, 0.5, "rad/s", "flywheel engages above this speed", [3]),
+    ("fxgain", 1, 0, 1, 0.01, "", "WebHaptics pulse strength, fraction of the 2.5 V pulse cap", [0, 1, 2, 3]),
+    ("tone", 0, 0, 400, 1, "Hz", "chiptune: pitch of the first click; 0 = silent", [0, 3]),
+    ("tvol", 1, 0, 2.5, 0.05, "V", "chiptune: note loudness", [0, 3]),
+    ("tlen", 120, 10, 500, 5, "ms", "chiptune: note length", [0, 3]),
     ("vmax", 1.4, 0, 1.4, 0.01, "V", "output cap", [0, 1, 2, 3]),
     ("tf", 0.02, 0.001, 0.2, 0.001, "s", "velocity filter: higher = smoother but laggier", [0, 1, 2, 3]),
 ]
@@ -83,8 +88,11 @@ def format_params(params: dict) -> str:
 
 class Hub:
     def __init__(self):
-        self.params = clamp_params(load_json(PARAMS_FILE, {}))
+        saved = load_json(PARAMS_FILE, {})
+        self.params = clamp_params(saved)
         self.presets = {name: clamp_params(p) for name, p in load_json(PRESETS_FILE, {}).items()}
+        # The feel (preset) last picked on the page; sliders tweak it but keep the name.
+        self.feel = saved.get("feel") if saved.get("feel") in self.presets else None
         self.sockets: set[WebSocket] = set()
         self.transport: asyncio.DatagramTransport | None = None
         self.knob_addr: tuple[str, int] | None = None  # where we send
@@ -166,6 +174,7 @@ class Hub:
             "type": "state",
             "params": self.params,
             "presets": self.presets,
+            "feel": self.feel,
             "spec": [dict(zip(("key", "default", "min", "max", "step", "unit", "hint", "modes"), s)) for s in SPEC],
         }
 
@@ -182,7 +191,7 @@ class Hub:
 
     def set_params(self, params: dict):
         self.params = clamp_params(self.params | params)
-        PARAMS_FILE.write_text(json.dumps(self.params, indent=2) + "\n")
+        PARAMS_FILE.write_text(json.dumps(self.params | {"feel": self.feel}, indent=2) + "\n")
         self.send_knob(format_params(self.params))
         self.broadcast(self.state())
 
@@ -191,6 +200,7 @@ class Hub:
         if kind == "params":
             self.set_params(msg.get("params", {}))
         elif kind == "preset" and msg.get("name") in self.presets:
+            self.feel = msg["name"]
             self.set_params(self.presets[msg["name"]])
         elif kind == "release":
             self.released = bool(msg.get("on"))
@@ -199,6 +209,8 @@ class Hub:
             self.released = False
             for _ in range(3):  # UDP can drop; X is idempotent
                 self.send_knob("X")
+        elif kind == "pulse" and msg.get("n") in (1, 2, 3, 4):  # play a WebHaptics pattern now
+            self.send_knob(f"H {msg['n']}")
         elif kind == "enable":
             self.send_knob("E")
 

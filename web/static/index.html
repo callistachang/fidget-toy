@@ -20,6 +20,15 @@
 
   .plot { border: 2px solid var(--fg); position: relative; min-height: 0; }
   .chartbox { position: absolute; inset: 8px; }
+  .feels { display: grid; gap: 8px; margin-bottom: 16px; }
+  .note { margin: 0 0 14px; color: var(--dim); }
+  .feels button { font-size: 16px; padding: 10px 14px; text-align: left; letter-spacing: 1px; }
+  .pulses { margin-bottom: 12px; }
+  .pulses button { padding: 10px 4px; white-space: nowrap; }
+  #wave { display: none; position: absolute; inset: 8px; width: calc(100% - 16px); height: calc(100% - 16px); }
+  .plot.haptics #wave { display: block; }
+  .plot.haptics > .chartbox, .plot.haptics > .overlay { display: none; }
+  .ctl { margin: 10px 0 14px; }
   .overlay { position: absolute; top: 10px; pointer-events: none; font-size: 12px; white-space: pre; background: rgba(0,0,0,.75); padding: 2px 6px; }
   #readout { left: 70px; color: var(--fg); }
   #legend { right: 14px; color: var(--dim); }
@@ -27,17 +36,13 @@
   #legend u { text-decoration: none; color: #fff; }
 
   #panel { overflow-y: auto; min-height: 0; padding-right: 4px; }
-  .section { margin-bottom: 10px; }
-  .title { color: var(--dim); font-size: 11px; letter-spacing: 2px; text-transform: uppercase; margin-bottom: 6px; border-bottom: 1px solid var(--line); padding-bottom: 2px; }
 
   button { font: inherit; background: var(--bg); color: var(--fg); border: 2px solid var(--fg); padding: 3px 9px; cursor: pointer; }
   button:hover { background: var(--line); }
   button.on, button.on:hover { background: var(--fg); color: var(--bg); }
   .seg { display: flex; flex-wrap: wrap; gap: 6px; }
   .seg.fill button { flex: 1; }
-  .presets button { border-width: 1px; padding: 2px 8px; }
 
-  .ctl { margin: 4px 0 6px; }
   .ctl .top { display: flex; align-items: baseline; gap: 6px; }
   .ctl label { flex: 1; color: var(--txt); cursor: help; }
   .ctl .unit { color: var(--dim); min-width: 52px; }
@@ -53,9 +58,6 @@
   #motor.off:hover { background: var(--line); }
   #motor.unknown, #motor.unknown:hover { color: var(--dim); border-color: var(--dim); background: var(--bg); cursor: default; }
 
-  .stops { display: flex; align-items: center; gap: 6px; margin: 6px 0; color: var(--dim); }
-  .stops input { width: 52px; text-align: center; }
-  .stops button { padding: 0 7px; border-width: 1px; }
 
   input[type=number] { font: inherit; background: var(--bg); color: var(--txt); border: 1px solid var(--line); padding: 1px 4px; -moz-appearance: textfield; }
   input[type=number]::-webkit-inner-spin-button, input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
@@ -84,6 +86,7 @@
 
   <div class="plot">
     <div class="chartbox"><canvas id="plot"></canvas></div>
+    <canvas id="wave"></canvas>
     <div class="overlay" id="readout">no knob yet</div>
     <div class="overlay" id="legend"><i>&mdash;</i> pull at each angle   <u>&#9632;</u> knob now</div>
   </div>
