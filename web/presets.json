@@ -1,9 +1,10 @@
 {
   "Freewheel": {"mode": 2, "d": 0},
-  "Clicks": {"mode": 0, "n": 6, "k": 12, "d": 0.01, "snap": 0.55, "dead": 0.005, "shape": 2},
-  "Waves": {"mode": 0, "n": 8, "k": 10, "d": 0.01, "snap": 0.55, "dead": 0, "shape": 1, "round": 0, "vmax": 1.4},
-  "Boing": {"mode": 1, "k": 1.2, "d": 0.02, "dead": 0.01},
-  "Fidget Spinner": {"mode": 3, "n": 6, "k": 4, "d": 0.02, "snap": 0.55, "dead": 0.01, "shape": 0, "assist": 0.15, "decel": 3, "vstart": 6},
-  "Chiptune": {"mode": 0, "n": 8, "k": 6, "d": 0.01, "snap": 0.55, "dead": 0.005, "shape": 1, "tone": 262, "tvol": 2, "tlen": 150},
+  "Clicky Detents": {"mode": 0, "n": 8, "k": 10, "d": 0.01, "snap": 0.55, "dead": 0.005, "shape": 0},
+  "Rounded Detents": {"mode": 0, "n": 8, "k": 10, "d": 0.01, "snap": 0.55, "dead": 0.005, "shape": 1},
+  "Notched Detents": {"mode": 0, "n": 8, "k": 10, "d": 0.01, "snap": 0.55, "dead": 0.005, "shape": 2},
+  "Spring": {"mode": 1, "k": 2, "d": 0.02, "dead": 0.01},
+  "Fidget Spinner": {"mode": 3, "n": 6, "k": 6, "d": 0.02, "snap": 0.55, "dead": 0.01, "shape": 0, "assist": 0.15, "decel": 3, "vstart": 6},
+  "Chiptune": {"mode": 0, "n": 8, "k": 6, "d": 0.01, "snap": 0.55, "dead": 0.005, "shape": 1, "tone": 262, "tvol": 2.5, "tlen": 150},
   "Haptics": {"mode": 1, "k": 3, "d": 0.02, "dead": 0.01, "fxgain": 1}
 }

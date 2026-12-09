@@ -1,12 +1,41 @@
 // Knob tuner page. Talks JSON to server.py over /ws.
 "use strict";
 
-const ACCENT = "#33ff66";
+// 8-bit palette (PICO-8-ish). Each feel has its own colour; the selected one
+// becomes the page accent (plot line, frame, sliders). setAccent() updates both.
+const FEEL_COLORS = {
+  "Freewheel": "#29adff", "Clicky Detents": "#00e436", "Rounded Detents": "#ffec27", "Notched Detents": "#ffa300",
+  "Spring": "#ff77a8", "Fidget Spinner": "#b98cff", "Chiptune": "#2ce8f5", "Haptics": "#ff6e59",
+};
+let ACCENT = "#00e436";
+let DIM = "#006a19";
 const GRID = "#123";
-const DIM = "#1a7a33";
+
+function dimmed(hex, k = 0.45) {
+  const n = parseInt(hex.slice(1), 16);
+  const c = [n >> 16, (n >> 8) & 255, n & 255].map((v) => Math.round(v * k));
+  return "#" + c.map((v) => v.toString(16).padStart(2, "0")).join("");
+}
+
+function setAccent(name) {
+  ACCENT = FEEL_COLORS[name] || "#00e436";
+  DIM = dimmed(ACCENT);
+  const root = document.documentElement.style;
+  root.setProperty("--fg", ACCENT);
+  root.setProperty("--dim", DIM);
+  root.setProperty("--line", dimmed(ACCENT, 0.28));
+  chart.data.datasets[0].borderColor = ACCENT;
+  for (const axis of [chart.options.scales.x, chart.options.scales.y]) {
+    axis.border.color = DIM;
+    axis.ticks.color = DIM;
+    axis.title.color = DIM;
+  }
+  chart.update("none");
+}
 const TAU = 2 * Math.PI;
 const DEG = 180 / Math.PI;
 const TRAIL = 30;
+const Y_VOLTS = 2.5; // both plots' y-axis: always -2.5..2.5 V
 
 let params = null;  // what we want (server's copy)
 let spec = [];
@@ -174,9 +203,10 @@ function draw() {
   if (key !== curveKey) {
     curveKey = key;
     chart.data.datasets[0].data = spring ? springCurve(p, center) : curve(p, detent, turn);
-    const vmax = Math.max(p.vmax, 0.05) * 1.15;
-    chart.options.scales.y.min = -vmax;
-    chart.options.scales.y.max = vmax;
+    // Fixed -2.5..2.5 V (the motor's hard cap) in every feel, so plots compare
+    // directly and a pulse's full swing fits.
+    chart.options.scales.y.min = -Y_VOLTS;
+    chart.options.scales.y.max = Y_VOLTS;
     const x = chart.options.scales.x;
     xTicks = [];
     if (spring) {
@@ -236,6 +266,7 @@ function onLine(line) {
              center: center === undefined ? (+detent * TAU) / params.n : +center };
     trail.push(live);
     if (trail.length > TRAIL) trail.shift();
+    onDetent(live.detent);
     renderMotor();
     renderReadout();
     scheduleDraw();
@@ -268,19 +299,8 @@ function mismatches() {
   return Object.keys(params).filter((k) => !(k in echo) || Math.abs(echo[k] - params[k]) > 1e-4 * Math.max(1, Math.abs(params[k])));
 }
 
-// Debug switch, local server only: hand the knob to knob.rcdis.co and back.
-function renderHandoff() {
-  const b = document.getElementById("handoff");
-  b.hidden = !status || status.link !== "udp";
-  if (b.hidden) return;
-  b.textContent = status.released ? "USING knob.rcdis.co (take back)" : "USING LOCAL (hand to knob.rcdis.co)";
-  b.classList.toggle("on", !status.released);
-}
-document.getElementById("handoff").onclick = () => send({ type: "release", on: !status.released });
-
 // One plain line; the details are in the tooltip.
 function renderStatus() {
-  renderHandoff();
   const el = document.getElementById("status");
   if (!status) {
     el.className = "bad"; el.textContent = "○ server offline, reconnecting..."; el.title = ""; return;
@@ -300,27 +320,26 @@ function renderStatus() {
 // Demo layout: pick a feel, then at most 2-3 settings, and only ones that
 // visibly change the plot. Picking a feel resets everything else to it.
 
+// Rows of feel buttons, top to bottom. "PULSES" is the row of WebHaptics play
+// buttons, which picks Haptics and plays the pattern. Feels not listed here
+// (say, added later) still get a row of their own at the bottom.
+const LAYOUT = [["Freewheel"], ["Clicky Detents", "Rounded Detents", "Notched Detents"], ["Spring"], ["Fidget Spinner"], ["Chiptune"], "PULSES"];
+
 const FEELS = {
   "Freewheel":      { settings: [] },
-  "Clicks":         { settings: ["n", "k", "shape"] },
-  "Waves":          { settings: ["n", "k"] },
-  "Boing":          { settings: ["k", "vmax"] },
-  "Fidget Spinner": { settings: ["n", "k"], note: "Try and spin, like a fidget spinner!" },
+  "Clicky Detents":  { settings: ["n", "k"] },  // triangle tops
+  "Rounded Detents": { settings: ["n", "k"] },  // sine waves
+  "Notched Detents": { settings: ["n", "k"] },  // squarish flat tops
+  "Spring":         { settings: ["k", "vmax"] },
+  "Fidget Spinner": { settings: ["k"], note: "Try and spin, like a fidget spinner!" },
   "Chiptune":       { settings: ["tone", "tvol", "tlen"], note: "You probably won't be able to hear it, it's very soft." },
   "Haptics":        { settings: [], pulses: true },
 };
-
-const SHAPES = [
-  { label: "Linear", hint: "pull grows steadily with distance" },
-  { label: "Rounded", hint: "soft, sine-shaped clicks" },
-  { label: "Notched", hint: "a sharp notch, then a flat hold" },
-];
 
 // mul converts the firmware value to what is shown.
 const CONTROLS = {
   n:    { label: "Clicks per turn", hint: "how many clicks in one full turn", digits: 0 },
   k:    { label: "Strength", hint: "how hard it pulls back", digits: 1 },
-  round: { label: "Roundness", unit: "%", mul: 100, hint: "-100 pointy, 0 pure sine, +100 flat-topped", digits: 0 },
   tone: { label: "Pitch", unit: "Hz", hint: "note of the first click; the rest climb do re mi fa sol la ti do", digits: 0 },
   tvol: { label: "Volume", unit: "%", mul: 100 / 2.5, hint: "how loud each note buzzes", digits: 0 },
   tlen: { label: "Note length", unit: "ms", hint: "how long each note rings", digits: 0 },
@@ -347,6 +366,7 @@ function setParam(key, value) {
   pending[key] = value;
   if (!flushTimer) flushTimer = setTimeout(() => { send({ type: "params", params: pending }); pending = {}; flushTimer = null; }, 30);
   scheduleDraw();
+  if (feel === "Chiptune") scheduleWave();
 }
 
 function h(tag, attrs = {}, ...children) {
@@ -360,15 +380,23 @@ function h(tag, attrs = {}, ...children) {
   return e;
 }
 
-// ---------------------------------------------------------------- pulse wave
-// In Haptics the angle plot says nothing, so the big plot shows the pattern
-// instead: pull (V) over time. Idle, it shows the last pattern dimmed; press
-// one and a playhead sweeps across in real time as the knob plays it.
+// ---------------------------------------------------------------- wave view
+// In Haptics and Chiptune the angle plot says little, so the big plot shows
+// pull (V) over time instead. Haptics: the pulse pattern; press one and a
+// playhead sweeps across in real time as the knob plays it. Chiptune: one
+// note, under a strip of the scale the clicks walk up; turn the knob and the
+// click's cell lights while the playhead sweeps its note. Idle, both show the
+// last thing played, dimmed.
 
 const PULSE_VOLTS = 2.5; // the firmware's PULSE_VOLTAGE_LIMIT: 100% Pulse strength
 const waveCanvas = document.getElementById("wave");
 let shownPattern = PULSES[0];
 let waveStart = null; // performance.now() when the shown pattern started playing
+let wavePending = false;
+
+function scheduleWave() {
+  if (!wavePending) { wavePending = true; requestAnimationFrame(() => { wavePending = false; drawWave(); }); }
+}
 
 function patternEnd(pattern) { return Math.max(...pattern.pulses.map(([start, dur]) => start + dur)); }
 
@@ -382,7 +410,7 @@ function playPulse(pattern) {
   send({ type: "pulse", n: pattern.n });
   shownPattern = pattern;
   waveStart = performance.now();
-  requestAnimationFrame(drawWave);
+  scheduleWave();
 }
 
 function niceStep(span, ticks) {
@@ -390,11 +418,19 @@ function niceStep(span, ticks) {
   return [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw);
 }
 
-function drawWave(now = performance.now()) {
-  if (feel !== "Haptics") return;
+function drawWave() {
+  if (feel === "Haptics") drawPulse();
+  else if (feel === "Chiptune") drawNote();
+}
+new ResizeObserver(() => drawWave()).observe(waveCanvas);
+
+// Clears the canvas and draws the grid, axes and labels, styled like the angle
+// plot, for 0..end ms with the plot's top edge at T. Returns what drawing on
+// it needs, or null while the canvas has no size.
+function waveAxes(end, T, xLabel) {
   const dpr = window.devicePixelRatio || 1;
   const w = waveCanvas.clientWidth, ht = waveCanvas.clientHeight;
-  if (!w || !ht) return;
+  if (!w || !ht) return null;
   if (waveCanvas.width !== Math.round(w * dpr) || waveCanvas.height !== Math.round(ht * dpr)) {
     waveCanvas.width = Math.round(w * dpr); waveCanvas.height = Math.round(ht * dpr);
   }
@@ -402,15 +438,11 @@ function drawWave(now = performance.now()) {
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, w, ht);
   g.font = "11px ui-monospace, Menlo, monospace";
-
-  const pattern = shownPattern, end = patternEnd(pattern);
-  const t = waveStart === null ? -1 : now - waveStart;
-  const L = 58, R = w - 12, T = 34, B = ht - 40;           // plot area
+  const L = 58, R = w - 12, B = ht - 40;
   const x = (ms) => L + ((R - L) * ms) / end;
-  const y = (v) => (T + B) / 2 - ((B - T) / 2) * (v / (PULSE_VOLTS * 1.05));
+  const y = (v) => (T + B) / 2 - ((B - T) / 2) * (v / Y_VOLTS);
 
-  // grid, axes and labels, styled like the angle plot
-  g.fillStyle = DIM; g.strokeStyle = GRID; g.lineWidth = 1;
+  g.fillStyle = DIM; g.lineWidth = 1;
   g.textAlign = "right"; g.textBaseline = "middle";
   for (const v of [-PULSE_VOLTS, 0, PULSE_VOLTS]) {
     g.strokeStyle = v === 0 ? DIM : GRID;
@@ -422,20 +454,21 @@ function drawWave(now = performance.now()) {
   for (let ms = 0; ms <= end + 1e-6; ms += step) {
     g.strokeStyle = GRID;
     g.beginPath(); g.moveTo(x(ms) + 0.5, T); g.lineTo(x(ms) + 0.5, B); g.stroke();
-    g.fillText(String(ms), x(ms), B + 6);
+    g.fillText(String(+ms.toFixed(6)), x(ms), B + 6);
   }
-  g.fillText("time after you press it (ms)", (L + R) / 2, B + 22);
+  g.fillText(xLabel, (L + R) / 2, B + 22);
   g.save(); g.translate(16, (T + B) / 2); g.rotate(-Math.PI / 2); g.fillText("pull (V)", 0, -6); g.restore();
-  g.textAlign = "left"; g.fillStyle = ACCENT;
-  g.fillText(`${pattern.label.toLowerCase()} · ${end} ms`, L + 6, 10);
+  return { g, ht, L, R, T, B, x, y, end };
+}
 
-  // the wave as one continuous line (4 samples per pixel), dim, then the part
-  // already played drawn again on top in bright
-  const amp = PULSE_VOLTS * (params ? params.fxgain : 1);
+// volts(ms) as one continuous line (4 samples per pixel), dim, then the part
+// up to t ms drawn again on top in bright, with a playhead at t.
+function traceWave(f, volts, t) {
+  const { g, ht, L, R, T, B, x, y, end } = f;
   const trace = () => {
     g.beginPath();
     for (let px = L; px <= R; px += 0.25) {
-      const v = waveAt(pattern, ((px - L) / (R - L)) * end) * amp;
+      const v = volts(((px - L) / (R - L)) * end);
       px === L ? g.moveTo(px, y(v)) : g.lineTo(px, y(v));
     }
     g.stroke();
@@ -451,15 +484,105 @@ function drawWave(now = performance.now()) {
     g.restore();
   }
   if (t >= 0 && t <= end) { g.fillStyle = "#fff"; g.fillRect(Math.min(R - 2, x(t)), T, 2, B - T); }
-
-  if (t >= 0 && t < end + 300) requestAnimationFrame(drawWave);
-  else if (t >= end + 300 && waveStart !== null) { waveStart = null; drawWave(); } // back to dim
 }
-new ResizeObserver(() => drawWave()).observe(waveCanvas);
 
-// Haptics swaps the angle plot for the wave.
+function drawPulse() {
+  const pattern = shownPattern, end = patternEnd(pattern);
+  // Same clock as playPulse(). Not the requestAnimationFrame timestamp: that is
+  // when the frame began, which can be just before the click was handled, so
+  // the first frame came out negative and the playhead never started.
+  const t = waveStart === null ? -1 : Math.max(0, performance.now() - waveStart);
+  const f = waveAxes(end, 34, "time after you press it (ms)");
+  if (!f) return;
+  f.g.textAlign = "left"; f.g.fillStyle = ACCENT;
+  f.g.fillText(`${pattern.label.toLowerCase()} · ${end} ms`, f.L + 6, 10);
+  const amp = PULSE_VOLTS * (params ? params.fxgain : 1);
+  traceWave(f, (ms) => waveAt(pattern, ms) * amp, t);
+
+  if (t >= 0 && t < end + 300) scheduleWave();
+  else if (t >= end + 300 && waveStart !== null) { waveStart = null; scheduleWave(); } // back to dim
+}
+
+// ---- chiptune: a copy of startNote()/addNote() in knob_wifi.ino
+const MAJOR = [0, 2, 4, 5, 7, 9, 11];  // semitones above do
+const SOLFEGE = ["do", "re", "mi", "fa", "sol", "la", "ti"];
+let noteClick = 0;     // 0..n-1, the click whose note is shown
+let noteStart = null;  // performance.now() when telemetry showed that click
+let lastDetent = null;
+
+function clicks() { return Math.max(1, Math.round(params.n)); }
+function wrapClick(detent) { const n = clicks(); return ((detent % n) + n) % n; }
+function noteHz(click) {
+  return Math.min(params.tone * 2 ** ((12 * Math.floor(click / 7) + MAJOR[click % 7]) / 12), 4000);
+}
+// do re mi ... ti, then do' re' ... an octave up
+function noteName(click) { return SOLFEGE[click % 7] + "'".repeat(Math.floor(click / 7)); }
+
+// From telemetry (50 Hz, so a fast spin can skip clicks; the knob still plays
+// each one, the page just shows the latest).
+function onDetent(detent) {
+  if (lastDetent !== null && detent !== lastDetent && feel === "Chiptune") {
+    noteClick = wrapClick(detent);
+    if (params.tone > 0) noteStart = performance.now();
+    scheduleWave();
+  }
+  lastDetent = detent;
+}
+
+function drawNote() {
+  if (!params) return;
+  const n = clicks(), end = params.tlen, amp = params.tvol;
+  noteClick = Math.min(noteClick, n - 1);
+  const hz = noteHz(noteClick), silent = params.tone <= 0;
+  const t = noteStart === null ? -1 : Math.max(0, performance.now() - noteStart);
+  const playing = t >= 0 && t <= end;
+  const f = waveAxes(end, 82, "time after the click (ms)");
+  if (!f) return;
+  const { g, L, R, x, y } = f;
+
+  // the scale: one cell per click, the shown click's lit
+  const cw = (R - L) / n, top = 4, sh = 40;
+  g.textAlign = "center"; g.textBaseline = "middle";
+  for (let i = 0; i < n; i++) {
+    const cx = L + i * cw, on = i === noteClick;
+    if (on && playing) { g.fillStyle = ACCENT; g.fillRect(cx + 1, top, cw - 2, sh); }
+    g.strokeStyle = on ? ACCENT : GRID; g.lineWidth = 1;
+    g.strokeRect(cx + 1.5, top + 0.5, cw - 3, sh - 1);
+    g.fillStyle = on && playing ? "#000" : on ? ACCENT : DIM;
+    if (cw >= 40 && !silent) {
+      g.fillText(noteName(i), cx + cw / 2, top + 13);
+      g.fillText(String(Math.round(noteHz(i))), cx + cw / 2, top + 28);
+    } else if (cw >= 22) {
+      g.fillText(noteName(i), cx + cw / 2, top + sh / 2);
+    }
+  }
+
+  g.textAlign = "left"; g.textBaseline = "top"; g.fillStyle = ACCENT;
+  g.fillText(silent ? "tone is 0 Hz, so clicks are silent"
+                    : `click ${noteClick}: ${noteName(noteClick)} · ${hz.toFixed(0)} Hz square wave · fades out over ${end} ms`,
+             L + 6, top + sh + 12);
+
+  // the envelope the square wave fades inside
+  if (!silent) {
+    g.save(); g.setLineDash([4, 4]); g.strokeStyle = DIM; g.lineWidth = 1;
+    for (const s of [1, -1]) { g.beginPath(); g.moveTo(x(0), y(s * amp)); g.lineTo(x(end), y(0)); g.stroke(); }
+    g.restore();
+  }
+  traceWave(f, (ms) => {
+    if (silent || ms >= end) return 0;
+    const cycles = ms * 1e-3 * hz;
+    return (cycles - Math.floor(cycles) < 0.5 ? 1 : -1) * amp * (1 - ms / end);
+  }, t);
+
+  if (t >= 0 && t < end + 300) scheduleWave();
+  else if (t >= end + 300 && noteStart !== null) { noteStart = null; scheduleWave(); } // back to dim
+}
+
+// Haptics and Chiptune swap the angle plot for the wave.
 function showPlotFor(name) {
-  document.querySelector(".plot").classList.toggle("haptics", name === "Haptics");
+  setAccent(name);
+  if (name === "Chiptune" && live && params) noteClick = wrapClick(live.detent);
+  document.querySelector(".plot").classList.toggle("waveview", name === "Haptics" || name === "Chiptune");
   drawWave();
 }
 
@@ -485,12 +608,14 @@ function slider(key) {
     range);
 }
 
-function setting(key) {
-  if (key !== "shape") return slider(key);
-  const picker = h("div", { class: "ctl" }, h("div", { class: "top" }, h("label", { title: "shape of each click" }, "Click shape")),
-    segmented(SHAPES, (i) => i === params.shape, (i) => { setParam("shape", i); renderControls(); }));
-  // Rounded clicks get a Roundness slider right under the picker.
-  return params.shape === 1 ? h("div", {}, picker, slider("round")) : picker;
+
+
+// LAYOUT, minus feels the server doesn't have, plus any it has that LAYOUT lacks.
+function feelRows() {
+  const rows = LAYOUT.map((row) => (row === "PULSES" ? ("Haptics" in presets ? row : null) : row.filter((n) => n in presets)))
+    .filter((row) => row && row.length);
+  const placed = new Set(LAYOUT.flat().concat("Haptics"));
+  return rows.concat(Object.keys(presets).filter((n) => !placed.has(n)).map((n) => [n]));
 }
 
 function pickFeel(name) {
@@ -515,16 +640,24 @@ function renderControls() {
   const info = FEELS[feel];
   showPlotFor(feel);
   panel.replaceChildren(...[
-    h("div", { class: "feels" }, ...Object.keys(presets).map((name) =>
-      h("button", { class: name === feel ? "on" : "", onclick: () => pickFeel(name) }, name))),
+    h("div", { class: "feels" }, ...feelRows().map((row) => row === "PULSES"
+      // the WebHaptics patterns, boxed and labelled so they read as haptics
+      ? h("div", { class: "hapticbox", style: `--c: ${FEEL_COLORS.Haptics}` },
+          h("div", { class: "boxlabel" }, "HAPTICS \u00b7 press one to feel it"),
+          h("div", { class: "feelrow pulserow" }, ...PULSES.map((pattern) => h("button", {
+            class: feel === "Haptics" && pattern === shownPattern ? "on" : "", title: pattern.hint, style: `--c: ${FEEL_COLORS.Haptics}`,
+            onclick: () => { if (feel !== "Haptics") pickFeel("Haptics"); playPulse(pattern); renderControls(); },
+          }, `\u25B6 ${pattern.label}`))))
+      // shared rows wrap long names onto two lines ("Clicky / Detents")
+      : h("div", { class: "feelrow" }, ...row.map((name) => h("button", {
+          class: name === feel ? "on" : "", style: `--c: ${FEEL_COLORS[name] || "#00e436"}`, onclick: () => pickFeel(name),
+        }, row.length > 1 ? name.replace(" ", "\n") : name))))),
     info && info.note ? h("p", { class: "note" }, info.note) : null,
-    info && info.pulses ? h("div", { class: "seg fill pulses" }, ...PULSES.map((pattern) =>
-      h("button", { title: pattern.hint, onclick: () => playPulse(pattern) }, `▶ ${pattern.label}`))) : null,
-    ...(info ? info.settings.map(setting) : []),
+    ...(info ? info.settings.map(slider) : []),
   ].filter(Boolean));
 }
 
-function layoutKey() { return `${feel}/${params.shape}/${Object.keys(presets).join()}/${spec.length}`; }
+function layoutKey() { return `${feel}/${shownPattern.n}/${Object.keys(presets).join()}/${spec.length}`; }
 
 // ---------------------------------------------------------------- motor
 // One button. Its look always comes from what the knob reports, never from
