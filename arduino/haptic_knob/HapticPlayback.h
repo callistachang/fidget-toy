@@ -1,5 +1,4 @@
-// WebHaptics patterns (https://haptics.lochie.me/), copied from
-// ../closed_loop_i2c_haptics/HapticPlayback.h so this sketch stands alone.
+// WebHaptics patterns (https://haptics.lochie.me/).
 #pragma once
 #include <math.h>
 #include <stdint.h>

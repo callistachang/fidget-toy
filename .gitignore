@@ -1,7 +1,9 @@
 private/
 .venv-tools/
 arduino/libraries
+arduino/*/build/
 secrets.h
 .venv/
 __pycache__/
 web/params.json
+cad/out/

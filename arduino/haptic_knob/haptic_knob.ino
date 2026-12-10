@@ -1,10 +1,9 @@
 /*
   Haptic knob with live tuning over WiFi.
 
-  Same hardware and motor setup as closed_loop.ino. All haptic parameters live
-  in a Params struct and can be changed from the tuning page in ../../web,
-  either over UDP from a laptop on the same WiFi, or through a WebSocket the
-  knob opens to the hosted server (SERVER_HOST below).
+  All haptic parameters live in a Params struct and can be changed from the
+  tuning page in ../../web, either over UDP from a laptop on the same WiFi, or
+  through a WebSocket the knob opens to the hosted server (SERVER_HOST below).
 
   Cores:
     core 1  Arduino loop(): FOC + calculateVoltage only. Never touches WiFi.
@@ -29,10 +28,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <Adafruit_GC9A01A.h>
 #include <ESPmDNS.h>
 #include <SimpleFOC.h>
-#include <SPI.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <WebSocketsClient.h>
@@ -42,15 +39,11 @@
 
 constexpr int ENABLE_PIN = 23;
 // Encoder I2C clock. The encoder read is most of each FOC loop, so this sets
-// the loop rate, which is also the sample rate of chiptune notes.
-constexpr uint32_t I2C_CLOCK_HZ = 400000;
+// the loop rate, which is also the sample rate of chiptune notes. 1 MHz is the
+// ESP32's ceiling; drop back to 400000 if reads fail or the angle gets noisy.
+constexpr uint32_t I2C_CLOCK_HZ = 1000000;
 constexpr float MOTOR_VOLTAGE_LIMIT = 1.4f;  // clicks, springs, flywheel (vmax tops out here)
 constexpr float PULSE_VOLTAGE_LIMIT = 2.5f;  // brief WebHaptics pulses only; the motor's hard cap
-constexpr int LCD_SCK = 13;
-constexpr int LCD_MOSI = 19;
-constexpr int LCD_CS = 4;
-constexpr int LCD_DC = 16;
-constexpr int LCD_RST = 17;
 
 constexpr uint16_t LISTEN_PORT = 4210;
 constexpr uint16_t REPLY_PORT = 4211;
@@ -65,13 +58,11 @@ constexpr uint32_t LOCAL_TIMEOUT_MS = 3000;  // UDP silence before handing back 
 BLDCMotor motor(7);
 BLDCDriver6PWM driver(25, 26, 27, 14, 32, 33, ENABLE_PIN);
 MagneticSensorI2C encoder(MT6701_I2C);
-Adafruit_GC9A01A lcd(&SPI, LCD_DC, LCD_CS, LCD_RST);
-GFXcanvas16 detentDigit(72, 32);
 
 // ---------------------------------------------------------------- params
 
 enum Mode { MODE_DETENTS = 0, MODE_SPRING = 1, MODE_FREE = 2, MODE_FLYWHEEL = 3 };
-enum Shape { SHAPE_LINEAR = 0, SHAPE_SINE = 1, SHAPE_NOTCH = 2 };
+enum Shape { SHAPE_LINEAR = 0, SHAPE_SINE = 1 };
 
 // All fields are floats so one table can parse and clamp them; integer fields
 // are rounded on receipt.
@@ -114,7 +105,7 @@ constexpr Field FIELDS[] = {
   {"dead", &Params::dead, 0, 0.2f, false},
   {"vmax", &Params::vmax, 0, MOTOR_VOLTAGE_LIMIT, false},
   {"tf", &Params::tf, 0.001f, 0.2f, false},
-  {"shape", &Params::shape, 0, 2, true},
+  {"shape", &Params::shape, 0, 1, true},
   {"round", &Params::round, -1, 1, false},
   {"lo", &Params::lo, -999, 999, true},
   {"hi", &Params::hi, -999, 999, true},
@@ -148,76 +139,10 @@ volatile bool stopRequested = false;
 volatile bool enableRequested = false;
 volatile int pulseRequested = 0;  // WebHaptics pattern to play now: 1 success, 2 nudge, 3 error, 4 buzz
 
-// ---------------------------------------------------------------- display
-
-constexpr uint16_t TICK_COLOR = 0x4208;
-constexpr uint16_t ACTIVE_COLOR = 0x07FF;
-
 float origin = 0;
 int detent = 0;
 float springCenter = 0;  // spring mode: the angle it pulls back to
 bool ready = false;
-bool lcdReady = false;
-int lcdTicks = 0;      // tick count currently drawn
-int lcdActive = 0;     // highlighted tick
-int lcdNumber = 0;     // number shown in the middle
-
-// Tick i of n, starting at the top and going clockwise.
-void tickPosition(int i, int n, int16_t& x, int16_t& y) {
-  const float a = _2PI * i / n;
-  x = static_cast<int16_t>(lroundf(120 + 100 * sinf(a)));
-  y = static_cast<int16_t>(lroundf(120 - 100 * cosf(a)));
-}
-
-void drawTick(int i, int n, uint16_t color) {
-  int16_t x, y;
-  tickPosition(i, n, x, y);
-  lcd.fillCircle(x, y, 4, color);
-}
-
-void drawNumber(int number) {
-  // Send only the digits' rectangle over SPI during motor control.
-  char text[8];
-  snprintf(text, sizeof(text), "%d", number);
-  detentDigit.fillScreen(0);
-  detentDigit.setCursor((detentDigit.width() - 24 * static_cast<int>(strlen(text))) / 2, 0);
-  detentDigit.print(text);
-  lcd.drawRGBBitmap(84, 104, detentDigit.getBuffer(), detentDigit.width(), detentDigit.height());
-}
-
-// Redraws only what changed: the tick ring when n changes, else two ticks.
-void updateDisplay(int n, int active, int number) {
-  if (!lcdReady) return;
-  if (n != lcdTicks) {
-    for (int i = 0; i < lcdTicks; i++) drawTick(i, lcdTicks, 0);
-    for (int i = 0; i < n; i++) drawTick(i, n, TICK_COLOR);
-    lcdTicks = n;
-    lcdActive = -1;
-  }
-  if (active != lcdActive) {
-    if (lcdActive >= 0) drawTick(lcdActive, n, TICK_COLOR);
-    drawTick(active, n, ACTIVE_COLOR);
-    lcdActive = active;
-  }
-  if (number != lcdNumber) {
-    drawNumber(number);
-    lcdNumber = number;
-  }
-}
-
-void initDisplay() {
-  if (!detentDigit.getBuffer() || !SPI.begin(LCD_SCK, -1, LCD_MOSI, LCD_CS)) {
-    Serial.println("LCD init failed.");
-    return;
-  }
-  lcd.begin(20000000);
-  lcd.fillScreen(0);
-  detentDigit.setTextSize(4);
-  detentDigit.setTextColor(ACTIVE_COLOR);
-  lcdReady = true;
-  lcdNumber = -1;
-  updateDisplay(static_cast<int>(Params{}.n), 0, 0);
-}
 
 // ---------------------------------------------------------------- network (core 0)
 
@@ -420,7 +345,6 @@ void setup() {
   pinMode(ENABLE_PIN, OUTPUT);
   digitalWrite(ENABLE_PIN, LOW);
   Serial.begin(115200);
-  initDisplay();
 
   // WiFi comes up on core 0 while the motor calibrates here.
   xTaskCreatePinnedToCore(netTask, "net", 8192, nullptr, 1, nullptr, 0);
@@ -437,6 +361,7 @@ void setup() {
     return stop("Encoder init failed.");
   }
   encoder.init(&Wire);
+  Serial.printf("I2C clock %lu Hz\n", static_cast<unsigned long>(Wire.getClock()));
 
   // driver configuration
   driver.voltage_power_supply = 5.0f;
@@ -463,7 +388,6 @@ void setup() {
   }
 
   origin = motor.shaftAngle();
-  Serial.println("Detent=0");
 
   ready = true;
 }
@@ -494,13 +418,8 @@ float shapeVoltage(float x, float spacing, const Params& p) {
       // peak is held under vmax so the wave is never clipped flat. Callers pass
       // the raw offset (no deadband): the wave repeats every click, so the
       // curve is one smooth wave all the way round, whichever click is current.
-      const amplitude = std::min(p.k * spacing / _2PI, p.vmax);
+      const float amplitude = std::min(p.k * spacing / _2PI, p.vmax);
       return -amplitude * roundedWave(_2PI * x / spacing, p.round);
-    }
-    case SHAPE_NOTCH: {
-      // Full stiffness close in, then a constant hold.
-      const float edge = spacing / 6;
-      return -p.k * std::clamp(x, -edge, edge);
     }
     default:
       return -p.k * x;
@@ -571,7 +490,7 @@ float calculateVoltage(int& detent, float& coast, float springCenter, float angl
     } else if (mode == MODE_FLYWHEEL && updateCoast(coast, velocity, dt, p)) {
       voltage = p.assist * (coast - velocity);
     } else {
-      const sine = static_cast<int>(p.shape) == SHAPE_SINE;
+      const bool sine = static_cast<int>(p.shape) == SHAPE_SINE;
       voltage = shapeVoltage(sine ? offset : displacement, spacing, p) - (p.d * velocity);
     }
   }
@@ -593,8 +512,7 @@ int wrap(int value, int n) { return (value % n + n) % n; }
 
 // WebHaptics pulse, played only when the page asks ("H <n>"), in any mode.
 // It is a 100 Hz buzz on top of whatever the knob is doing; while it plays the
-// pull is squeezed to leave room for both halves of the buzz, as in
-// closed_loop_i2c_haptics.
+// pull is squeezed to leave room for both halves of the buzz.
 float addPulse(float voltage, uint32_t nowUs) {
   if (const int request = pulseRequested) {
     pulseRequested = 0;
@@ -677,13 +595,11 @@ void loop() {
     stopRequested = false;
     enableRequested = false;
     motor.disable();
-    Serial.println("Driver disabled (X).");
   } else if (enableRequested) {
     enableRequested = false;
     if (!motor.enabled) {
       recenter();
       motor.enable();
-      Serial.println("Driver enabled (E).");
     }
   }
 
@@ -712,7 +628,6 @@ void loop() {
     loopHz = loopCount * 1000 / (now - loopWindowStart);
     loopCount = 0;
     loopWindowStart = now;
-    Serial.printf("FOC loop %lu Hz\n", static_cast<unsigned long>(loopHz));
   }
 
   portENTER_CRITICAL(&shared);
@@ -725,11 +640,4 @@ void loop() {
   sharedTelemetry.springCenter = springCenter;
   sharedTelemetry.loopHz = loopHz;
   portEXIT_CRITICAL(&shared);
-
-  if (detent != previousDetent) {
-    Serial.printf("Detent=%d\n", detent);
-  }
-  const int n = static_cast<int>(params.n);
-  const bool stops = params.lo <= params.hi;
-  updateDisplay(n, wrap(detent, n), stops ? detent : wrap(detent, n));
 }

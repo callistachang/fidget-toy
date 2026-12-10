@@ -1,6 +1,6 @@
 """Live tuning server for the haptic knob.
 
-browser --WebSocket /ws-- this server --UDP or WebSocket /knob-- knob (knob_wifi.ino)
+browser --WebSocket /ws-- this server --UDP or WebSocket /knob-- knob (haptic_knob.ino)
 
 The knob dials out to /knob when it can reach this server (the hosted copy);
 on a laptop on the same WiFi, the server sends UDP to knob.local instead.
@@ -30,14 +30,14 @@ KNOB_PORT = 4210  # knob listens here
 LISTEN_PORT = 4211  # knob replies here
 
 # key, default, min, max, step, unit, hint, modes it matters in
-# (0 detents, 1 spring, 2 free, 3 flywheel). Ranges match FIELDS in knob_wifi.ino.
+# (0 detents, 1 spring, 2 free, 3 flywheel). Ranges match FIELDS in haptic_knob.ino.
 SPEC = [
     ("n", 6, 2, 64, 1, "/turn", "clicks per turn", [0, 3]),
     ("k", 7.5, 0, 30, 0.1, "V/rad", "stiffness: how hard each click pulls back", [0, 1, 3]),
     ("d", 0.015, 0, 0.2, 0.001, "V/(rad/s)", "damping: resists speed, kills wobble", [0, 1, 2, 3]),
     ("snap", 0.55, 0.5, 0.95, 0.01, "step", "how far past halfway before it jumps to the next click", [0, 3]),
     ("dead", 0.01745, 0, 0.2, 0.001, "rad", "deadband: slack around each center with no pull", [0, 1, 3]),
-    ("shape", 0, 0, 2, 1, "", "0 linear, 1 sine (rounded), 2 notch (sharp then flat)", [0, 3]),
+    ("shape", 0, 0, 1, 1, "", "0 linear, 1 sine (rounded)", [0, 3]),
     ("round", 0, -1, 1, 0.05, "", "rounded clicks: -1 pointy, 0 pure sine, 1 flat-topped", [0, 3]),
     ("lo", 1, -999, 999, 1, "click", "first click inside the end stops", [0, 3]),
     ("hi", 0, -999, 999, 1, "click", "last click inside the end stops", [0, 3]),

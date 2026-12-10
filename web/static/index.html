@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Haptic Knob by Callista Chang</title>
+<title>Haptic Knob</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   :root { --fg: #00e436; --dim: #006a19; --line: #004010; --bg: #000; --txt: #eee; --stop: #ff3b30; --ok: #00e436; }
@@ -14,7 +14,6 @@
   #app { height: 100vh; display: grid; grid-template-rows: auto 1fr; grid-template-columns: 1fr 380px; gap: 12px 16px; padding: 12px 16px; }
   header { grid-column: 1 / -1; display: flex; align-items: center; gap: 20px; }
   h1 { font-size: 20px; margin: 0; letter-spacing: 3px; }
-  h1 .by { color: #fff; font-size: 13px; letter-spacing: 1px; margin-left: 6px; }
   .rclogo { display: block; line-height: 0; }
   .rclogo img { height: 44px; image-rendering: pixelated; display: block; }
   #status { flex: 1; color: var(--dim); }
@@ -91,7 +90,7 @@
 <div id="app">
   <header>
     <a class="rclogo" href="https://www.recurse.com/" target="_blank" rel="noopener" title="Recurse Center"><img src="/static/rc-logo.png" alt="Recurse Center logo"></a>
-    <h1><span class="rainbow"><span style="color:#ff004d">H</span><span style="color:#ffa300">A</span><span style="color:#ffec27">P</span><span style="color:#00e436">T</span><span style="color:#29adff">I</span><span style="color:#b98cff">C</span> <span style="color:#ff77a8">K</span><span style="color:#ff004d">N</span><span style="color:#ffa300">O</span><span style="color:#ffec27">B</span></span> <span class="by">by Callista Chang</span></h1>
+    <h1><span class="rainbow"><span style="color:#ff004d">H</span><span style="color:#ffa300">A</span><span style="color:#ffec27">P</span><span style="color:#00e436">T</span><span style="color:#29adff">I</span><span style="color:#b98cff">C</span> <span style="color:#ff77a8">K</span><span style="color:#ff004d">N</span><span style="color:#ffa300">O</span><span style="color:#ffec27">B</span></span></h1>
     <span id="status">connecting...</span>
     <button id="motor" class="unknown"><b>NO KNOB</b><small>waiting...</small></button>
   </header>
